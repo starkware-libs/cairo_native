@@ -288,11 +288,10 @@ impl StarknetSyscallHandler for DummySyscallHandler {
 // TODO: Move to the correct place or remove if unused. See: https://github.com/starkware-libs/cairo_native/issues/1222
 pub(crate) mod handler {
     use super::*;
-    use crate::utils::libc_malloc;
     use std::{
         alloc::Layout,
         fmt::Debug,
-        mem::{size_of, ManuallyDrop, MaybeUninit},
+        mem::{ManuallyDrop, MaybeUninit},
         ptr::{null_mut, NonNull},
     };
 
@@ -704,6 +703,17 @@ pub(crate) mod handler {
             }
         }
 
+        /// Allocates uninitialized space for a `E` in the per-execution arena, so that it is
+        /// released with the rest of the invocation memory (like any other box).
+        unsafe fn arena_alloc<E>() -> NonNull<E> {
+            let layout = Layout::new::<E>();
+            NonNull::new(crate::runtime::cairo_native__arena_alloc(
+                layout.size() as u64,
+                layout.align() as u64,
+            ) as *mut E)
+            .unwrap()
+        }
+
         unsafe fn alloc_mlir_array<E: Clone>(data: &[E]) -> ArrayAbi<E> {
             match data.len() {
                 0 => ArrayAbi {
@@ -779,19 +789,13 @@ pub(crate) mod handler {
                     ok: ManuallyDrop::new(SyscallResultAbiOk {
                         tag: 0u8,
                         payload: unsafe {
-                            let mut block_info_ptr = NonNull::new(libc_malloc(
-                                size_of::<BlockInfoAbi>(),
-                            )
-                                as *mut BlockInfoAbi)
-                            .unwrap();
+                            let mut block_info_ptr = Self::arena_alloc::<BlockInfoAbi>();
                             block_info_ptr.as_mut().block_number = x.block_info.block_number;
                             block_info_ptr.as_mut().block_timestamp = x.block_info.block_timestamp;
                             block_info_ptr.as_mut().sequencer_address =
                                 Felt252Abi(x.block_info.sequencer_address.to_bytes_le());
 
-                            let mut tx_info_ptr =
-                                NonNull::new(libc_malloc(size_of::<TxInfoAbi>()) as *mut TxInfoAbi)
-                                    .unwrap();
+                            let mut tx_info_ptr = Self::arena_alloc::<TxInfoAbi>();
                             tx_info_ptr.as_mut().version =
                                 Felt252Abi(x.tx_info.version.to_bytes_le());
                             tx_info_ptr.as_mut().account_contract_address =
@@ -810,10 +814,7 @@ pub(crate) mod handler {
                                 Felt252Abi(x.tx_info.chain_id.to_bytes_le());
                             tx_info_ptr.as_mut().nonce = Felt252Abi(x.tx_info.nonce.to_bytes_le());
 
-                            let mut execution_info_ptr =
-                                NonNull::new(libc_malloc(size_of::<ExecutionInfoAbi>())
-                                    as *mut ExecutionInfoAbi)
-                                .unwrap();
+                            let mut execution_info_ptr = Self::arena_alloc::<ExecutionInfoAbi>();
                             execution_info_ptr.as_mut().block_info = block_info_ptr;
                             execution_info_ptr.as_mut().tx_info = tx_info_ptr;
                             execution_info_ptr.as_mut().caller_address =
@@ -843,25 +844,15 @@ pub(crate) mod handler {
                     ok: ManuallyDrop::new(SyscallResultAbiOk {
                         tag: 0u8,
                         payload: unsafe {
-                            let mut execution_info_ptr =
-                                NonNull::new(libc_malloc(size_of::<ExecutionInfoV2Abi>())
-                                    as *mut ExecutionInfoV2Abi)
-                                .unwrap();
+                            let mut execution_info_ptr = Self::arena_alloc::<ExecutionInfoV2Abi>();
 
-                            let mut block_info_ptr = NonNull::new(libc_malloc(
-                                size_of::<BlockInfoAbi>(),
-                            )
-                                as *mut BlockInfoAbi)
-                            .unwrap();
+                            let mut block_info_ptr = Self::arena_alloc::<BlockInfoAbi>();
                             block_info_ptr.as_mut().block_number = x.block_info.block_number;
                             block_info_ptr.as_mut().block_timestamp = x.block_info.block_timestamp;
                             block_info_ptr.as_mut().sequencer_address =
                                 Felt252Abi(x.block_info.sequencer_address.to_bytes_le());
 
-                            let mut tx_info_ptr = NonNull::new(
-                                libc_malloc(size_of::<TxInfoV2Abi>()) as *mut TxInfoV2Abi,
-                            )
-                            .unwrap();
+                            let mut tx_info_ptr = Self::arena_alloc::<TxInfoV2Abi>();
                             tx_info_ptr.as_mut().version =
                                 Felt252Abi(x.tx_info.version.to_bytes_le());
                             tx_info_ptr.as_mut().signature = Self::alloc_mlir_array(
@@ -939,25 +930,15 @@ pub(crate) mod handler {
                     ok: ManuallyDrop::new(SyscallResultAbiOk {
                         tag: 0u8,
                         payload: unsafe {
-                            let mut execution_info_ptr =
-                                NonNull::new(libc_malloc(size_of::<ExecutionInfoV3Abi>())
-                                    as *mut ExecutionInfoV3Abi)
-                                .unwrap();
+                            let mut execution_info_ptr = Self::arena_alloc::<ExecutionInfoV3Abi>();
 
-                            let mut block_info_ptr = NonNull::new(libc_malloc(
-                                size_of::<BlockInfoAbi>(),
-                            )
-                                as *mut BlockInfoAbi)
-                            .unwrap();
+                            let mut block_info_ptr = Self::arena_alloc::<BlockInfoAbi>();
                             block_info_ptr.as_mut().block_number = x.block_info.block_number;
                             block_info_ptr.as_mut().block_timestamp = x.block_info.block_timestamp;
                             block_info_ptr.as_mut().sequencer_address =
                                 Felt252Abi(x.block_info.sequencer_address.to_bytes_le());
 
-                            let mut tx_info_ptr = NonNull::new(
-                                libc_malloc(size_of::<TxInfoV3Abi>()) as *mut TxInfoV3Abi,
-                            )
-                            .unwrap();
+                            let mut tx_info_ptr = Self::arena_alloc::<TxInfoV3Abi>();
                             tx_info_ptr.as_mut().version =
                                 Felt252Abi(x.tx_info.version.to_bytes_le());
                             tx_info_ptr.as_mut().signature = Self::alloc_mlir_array(
