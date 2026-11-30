@@ -1170,6 +1170,41 @@ mod test {
         );
     }
 
+    /// Inputs are not required to be reduced: `0 - 8 (mod 7)` is `6`.
+    /// The subtrahend is larger than `minuend + modulus`, so this only holds as the circuit
+    /// info reduces every input (`1 * input`) before it reaches a sub gate.
+    #[test]
+    fn run_sub_circuit_unreduced_input() {
+        let program = crate::load_cairo! {
+            use core::circuit::{
+                CircuitElement, CircuitInput, circuit_sub, EvalCircuitTrait, u384,
+                CircuitOutputsTrait, CircuitModulus, AddInputResultTrait, CircuitInputs,
+            };
+
+            fn main() -> u384 {
+                let in1 = CircuitElement::<CircuitInput<0>> {};
+                let in2 = CircuitElement::<CircuitInput<1>> {};
+                let sub = circuit_sub(in1, in2);
+                let modulus = TryInto::<_, CircuitModulus>::try_into([7, 0, 0, 0]).unwrap();
+                let outputs = (sub,)
+                    .new_inputs()
+                    .next([0, 0, 0, 0])
+                    .next([8, 0, 0, 0])
+                    .done()
+                    .eval(modulus)
+                    .unwrap();
+                outputs.get_output(sub)
+            }
+        };
+
+        run_program_assert_output(
+            &program,
+            "main",
+            &[],
+            jit_enum!(0, jit_struct!(u384(["0x6", "0x0", "0x0", "0x0"]))),
+        );
+    }
+
     #[test]
     fn run_mul_circuit() {
         let program = get_compiled_program("programs/libfuncs/circuit_mul");
