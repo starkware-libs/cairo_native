@@ -15,6 +15,9 @@ env:
 
 jobs:
   bench-hyperfine:
+    permissions:
+      contents: read
+      pull-requests: write
     name: Hyperfine
     runs-on: ubuntu-24.04
     env:
@@ -202,6 +205,8 @@ jobs:
           path: bench-results-${{matrix.branch}}
 
   show-outputs:
+    permissions:
+      pull-requests: write
     name: Print Bench Results
     runs-on: ubuntu-24.04
     needs: [ run-bench ]
