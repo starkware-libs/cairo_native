@@ -299,6 +299,8 @@ where
 {
     pub module: &'this Module<'ctx>,
     pub init_block: &'this BlockRef<'ctx, 'this>,
+    /// The pointer to the builtin costs table, if the current function already fetched it.
+    pub builtin_costs_ptr: &'this Cell<Option<Value<'ctx, 'this>>>,
 
     pub region: &'this Region<'ctx>,
     pub blocks_arena: &'this Bump,
@@ -336,6 +338,35 @@ where
                     .collect()
             })
             .collect()
+    }
+
+    /// Return the pointer to the builtin costs table.
+    ///
+    /// ## Caching
+    ///
+    /// The first request emits the runtime call in the init block. The init block dominates the
+    /// whole function, so the next requests reuse the same value. The runtime call returns the
+    /// address of a thread local, which is constant for the duration of the function. LLVM
+    /// cannot merge the calls by itself, because the call is indirect.
+    pub fn builtin_costs_ptr(
+        &self,
+        context: &'ctx Context,
+        metadata: &mut MetadataStorage,
+        location: Location<'ctx>,
+    ) -> Result<Value<'ctx, 'this>> {
+        if let Some(value) = self.builtin_costs_ptr.get() {
+            return Ok(value);
+        }
+
+        let value = metadata
+            .get_mut::<crate::metadata::runtime_bindings::RuntimeBindingsMeta>()
+            .ok_or(crate::error::Error::MissingMetadata)?
+            .get_costs_builtin(context, self.module, self.init_block, location)?
+            .result(0)?
+            .into();
+        self.builtin_costs_ptr.set(Some(value));
+
+        Ok(value)
     }
 
     /// Return the initialization block.

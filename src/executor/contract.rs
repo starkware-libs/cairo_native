@@ -44,7 +44,7 @@ use crate::{
         SEGMENT_ARENA_BUILTIN_SIZE,
     },
     executor::{invoke_trampoline, InvocationGuard},
-    metadata::runtime_bindings::setup_runtime,
+    metadata::{runtime_bindings::setup_runtime, ExportedFunctions},
     module::NativeModule,
     native_assert, native_panic,
     runtime::BLAKE_CALL_COUNT,
@@ -220,7 +220,7 @@ impl AotContractExecutor {
         // Compile the Sierra program.
         let NativeModule {
             module, registry, ..
-        } = context.compile(
+        } = context.compile_with_exports(
             program,
             true,
             Some(MetadataComputationConfig {
@@ -242,6 +242,16 @@ impl AotContractExecutor {
                 compute_runtime_costs: false,
             }),
             clone_option_mut!(stats),
+            // The executor calls only the contract entry points.
+            Some(ExportedFunctions(
+                chain!(
+                    entry_points.constructor.iter(),
+                    entry_points.external.iter(),
+                    entry_points.l1_handler.iter(),
+                )
+                .map(|x| x.function_idx as u64)
+                .collect(),
+            )),
         )?;
 
         if let Some(&mut ref mut stats) = stats {

@@ -157,3 +157,13 @@ mod test {
         assert!(ret_non_vacant.is_none());
     }
 }
+
+/// The set of Sierra function ids that need a C-interface wrapper.
+///
+/// ## Use
+///
+/// When this metadata is present, the compiler emits wrappers only for the listed functions.
+/// The other functions stay private, so LLVM can remove or inline them. When the metadata is
+/// absent, every function gets a wrapper.
+#[derive(Debug, Clone)]
+pub struct ExportedFunctions(pub std::collections::HashSet<u64>);
