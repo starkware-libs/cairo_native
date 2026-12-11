@@ -193,14 +193,19 @@ pub fn build<'ctx>(
                 false,
             )
         }
-        _ => llvm::r#type::r#struct(
-            context,
-            &[
-                IntegerType::new(context, (8 * layout.align()) as u32).into(),
-                llvm::r#type::array(i8_ty, (layout.size() - layout.align()) as u32),
-            ],
-            false,
-        ),
+        _ => {
+            // Pad the payload with words that have the width of the alignment. A byte array makes
+            // LLVM SROA rebuild each aggregate load one byte at a time, which multiplies the IR
+            // size. The word count rounds up. The struct size does not change, because LLVM pads
+            // the struct to its alignment.
+            let word_ty: Type = IntegerType::new(context, (8 * layout.align()) as u32).into();
+            let payload_words = (layout.size() - layout.align()).div_ceil(layout.align());
+            llvm::r#type::r#struct(
+                context,
+                &[word_ty, llvm::r#type::array(word_ty, payload_words as u32)],
+                false,
+            )
+        }
     })
 }
 

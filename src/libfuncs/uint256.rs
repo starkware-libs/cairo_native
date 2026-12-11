@@ -170,14 +170,8 @@ pub fn build_divmod<'ctx, 'this>(
         .result(0)?
         .into();
 
-    let result_div = entry
-        .append_operation(arith::divui(lhs, rhs, location))
-        .result(0)?
-        .into();
-    let result_rem = entry
-        .append_operation(arith::remui(lhs, rhs, location))
-        .result(0)?
-        .into();
+    let (result_div, result_rem) =
+        helper.wide_div_rem(context, metadata, entry, location, [lhs, rhs], i256_ty, 256)?;
 
     let result_div_lo = entry
         .append_operation(arith::trunci(result_div, i128_ty, location))

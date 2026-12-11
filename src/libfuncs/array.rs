@@ -19,12 +19,10 @@ use cairo_lang_sierra::{
 use melior::{
     dialect::{
         arith::{self, CmpiPredicate},
-        cf, llvm, ods, scf,
+        cf, llvm, scf,
     },
     helpers::{ArithBlockExt, BuiltinBlockExt, GepIndex, LlvmBlockExt},
-    ir::{
-        attribute::IntegerAttribute, r#type::IntegerType, Block, BlockLike, Location, Region, Value,
-    },
+    ir::{r#type::IntegerType, Block, BlockLike, Location, Region, Value},
     Context,
 };
 
@@ -350,32 +348,46 @@ pub fn build_append<'ctx, 'this>(
     }
 
     let data_ptr = entry.extract_value(context, location, entry.argument(0)?.into(), ptr_ty, 0)?;
-    let null_ptr = entry.append_op_result(llvm::zero(ptr_ty, location))?;
-    let is_empty = entry.append_op_result(
-        ods::llvm::icmp(
-            context,
-            IntegerType::new(context, 1).into(),
-            data_ptr,
-            null_ptr,
-            IntegerAttribute::new(IntegerType::new(context, 64).into(), 0).into(),
-            location,
-        )
-        .into(),
+    let array_capacity =
+        entry.extract_value(context, location, entry.argument(0)?.into(), len_ty, 3)?;
+    let array_end = entry.extract_value(context, location, entry.argument(0)?.into(), len_ty, 2)?;
+
+    // An empty array has a null buffer and a capacity of 0. The capacity check fails for it, and
+    // the growth path copies 0 bytes. An explicit null check is not necessary.
+    let has_space = entry.cmpi(
+        context,
+        CmpiPredicate::Ult,
+        array_end,
+        array_capacity,
+        location,
     )?;
     let array_obj = entry.append_op_result(scf::r#if(
-        is_empty,
+        has_space,
         &[self_ty],
         {
             let region = Region::new();
             let block = region.append_block(Block::new(&[]));
 
-            let k0_capacity = block.const_int_from_type(context, location, 0, len_ty)?;
-            let (array_capacity, new_alloc_size) =
-                compute_next_capacity(context, &block, location, elem_stride, k0_capacity)?;
+            block.append_operation(scf::r#yield(&[entry.argument(0)?.into()], location));
+            region
+        },
+        {
+            let region = Region::new();
+            let block = region.append_block(Block::new(&[]));
 
-            // Allocate data buffer from the arena.
+            let (new_capacity, new_alloc_size) =
+                compute_next_capacity(context, &block, location, elem_stride, array_capacity)?;
+
+            // Only [0, array_end) holds live data; the tail up to capacity is unused.
+            let array_end_64 =
+                block.extui(array_end, IntegerType::new(context, 64).into(), location)?;
+            let copy_size = block.muli(array_end_64, elem_stride, location)?;
             let data_align = block.const_int(context, location, elem_align, 64)?;
-            let data_ptr = {
+
+            // Arena-realloc the data (old buffer is abandoned in the arena).
+            // Pre-existing snapshots keep pointing at the old buffer, which remains
+            // alive in the arena; the memcpy preserves their visible prefix.
+            let new_data_ptr = {
                 let rtb = metadata.get_or_insert_with(RuntimeBindingsMeta::default);
                 rtb.arena_alloc(
                     context,
@@ -386,84 +398,11 @@ pub fn build_append<'ctx, 'this>(
                     data_align,
                 )?
             };
+            block.memcpy(context, location, data_ptr, new_data_ptr, copy_size);
 
             let array_obj = entry.argument(0)?.into();
-            let array_obj = block.insert_value(context, location, array_obj, data_ptr, 0)?;
-            let array_obj = block.insert_value(context, location, array_obj, array_capacity, 3)?;
-            block.append_operation(scf::r#yield(&[array_obj], location));
-            region
-        },
-        {
-            let region = Region::new();
-            let block = region.append_block(Block::new(&[]));
-
-            let array_capacity =
-                block.extract_value(context, location, entry.argument(0)?.into(), len_ty, 3)?;
-
-            let array_end =
-                block.extract_value(context, location, entry.argument(0)?.into(), len_ty, 2)?;
-            let has_space = block.cmpi(
-                context,
-                CmpiPredicate::Ult,
-                array_end,
-                array_capacity,
-                location,
-            )?;
-            let array_obj = block.append_op_result(scf::r#if(
-                has_space,
-                &[self_ty],
-                {
-                    let region = Region::new();
-                    let block = region.append_block(Block::new(&[]));
-
-                    block.append_operation(scf::r#yield(&[entry.argument(0)?.into()], location));
-                    region
-                },
-                {
-                    let region = Region::new();
-                    let block = region.append_block(Block::new(&[]));
-
-                    let (new_capacity, new_alloc_size) = compute_next_capacity(
-                        context,
-                        &block,
-                        location,
-                        elem_stride,
-                        array_capacity,
-                    )?;
-
-                    // Only [0, array_end) holds live data; the tail up to capacity is unused.
-                    let array_end_64 =
-                        block.extui(array_end, IntegerType::new(context, 64).into(), location)?;
-                    let copy_size = block.muli(array_end_64, elem_stride, location)?;
-                    let data_align = block.const_int(context, location, elem_align, 64)?;
-
-                    // Arena-realloc the data (old buffer is abandoned in the arena).
-                    // Pre-existing snapshots keep pointing at the old buffer, which remains
-                    // alive in the arena; the memcpy preserves their visible prefix.
-                    let new_data_ptr = {
-                        let rtb = metadata.get_or_insert_with(RuntimeBindingsMeta::default);
-                        rtb.arena_alloc(
-                            context,
-                            helper.module,
-                            &block,
-                            location,
-                            new_alloc_size,
-                            data_align,
-                        )?
-                    };
-                    block.memcpy(context, location, data_ptr, new_data_ptr, copy_size);
-
-                    let array_obj = entry.argument(0)?.into();
-                    let array_obj =
-                        block.insert_value(context, location, array_obj, new_data_ptr, 0)?;
-                    let array_obj =
-                        block.insert_value(context, location, array_obj, new_capacity, 3)?;
-                    block.append_operation(scf::r#yield(&[array_obj], location));
-                    region
-                },
-                location,
-            ))?;
-
+            let array_obj = block.insert_value(context, location, array_obj, new_data_ptr, 0)?;
+            let array_obj = block.insert_value(context, location, array_obj, new_capacity, 3)?;
             block.append_operation(scf::r#yield(&[array_obj], location));
             region
         },

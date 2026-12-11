@@ -2,8 +2,8 @@
 
 use super::LibfuncHelper;
 use crate::{
-    error::{panic::ToNativeAssertError, Error, Result},
-    metadata::{gas::GasCost, runtime_bindings::RuntimeBindingsMeta, MetadataStorage},
+    error::{panic::ToNativeAssertError, Result},
+    metadata::{gas::GasCost, MetadataStorage},
     native_panic,
     utils::BuiltinCosts,
 };
@@ -86,15 +86,7 @@ pub fn build_withdraw_gas<'ctx, 'this>(
 ) -> Result<()> {
     let range_check = super::increment_builtin_counter(context, entry, location, entry.arg(0)?)?;
     let current_gas = entry.arg(1)?;
-    let builtin_ptr = {
-        let runtime = metadata
-            .get_mut::<RuntimeBindingsMeta>()
-            .ok_or(Error::MissingMetadata)?;
-        runtime
-            .get_costs_builtin(context, helper, entry, location)?
-            .result(0)?
-            .into()
-    };
+    let builtin_ptr = helper.builtin_costs_ptr(context, metadata, location)?;
 
     let gas_cost = metadata
         .get::<GasCost>()
@@ -147,15 +139,7 @@ pub fn build_redeposit_gas<'ctx, 'this>(
         .to_native_assert_error("redeposit_gas should always have a gas cost")?
         .clone();
 
-    let builtin_ptr = {
-        let runtime = metadata
-            .get_mut::<RuntimeBindingsMeta>()
-            .ok_or(Error::MissingMetadata)?;
-        runtime
-            .get_costs_builtin(context, helper, entry, location)?
-            .result(0)?
-            .into()
-    };
+    let builtin_ptr = helper.builtin_costs_ptr(context, metadata, location)?;
 
     let total_gas_cost_value =
         build_calculate_gas_cost(context, entry, location, gas_cost, builtin_ptr)?;
@@ -222,15 +206,7 @@ pub fn build_get_builtin_costs<'ctx, 'this>(
     _info: &SignatureOnlyConcreteLibfunc,
 ) -> Result<()> {
     // Get the ptr to the global, holding a ptr to the list.
-    let builtin_ptr = {
-        let runtime = metadata
-            .get_mut::<RuntimeBindingsMeta>()
-            .ok_or(Error::MissingMetadata)?;
-        runtime
-            .get_costs_builtin(context, helper, entry, location)?
-            .result(0)?
-            .into()
-    };
+    let builtin_ptr = helper.builtin_costs_ptr(context, metadata, location)?;
 
     helper.br(entry, 0, &[builtin_ptr], location)
 }
@@ -258,15 +234,7 @@ pub fn build_get_unspent_gas<'ctx, 'this>(
 
     let unspent_gas = match gas_wallet {
         GasWallet::Value(gas_wallet) => {
-            let builtin_ptr = {
-                let runtime = metadata
-                    .get_mut::<RuntimeBindingsMeta>()
-                    .ok_or(Error::MissingMetadata)?;
-                runtime
-                    .get_costs_builtin(context, helper, entry, location)?
-                    .result(0)?
-                    .into()
-            };
+            let builtin_ptr = helper.builtin_costs_ptr(context, metadata, location)?;
             let gas_cost = GasCost(
                 gas_wallet
                     .into_iter()
