@@ -195,6 +195,39 @@ impl AotContractExecutor {
         stats: Option<&mut Statistics>,
     ) -> Result<Option<Self>> {
         let output_path = output_path.into();
+        match Self::compile_into(
+            program,
+            entry_points,
+            sierra_version,
+            &output_path,
+            opt_level,
+            stats,
+        )? {
+            Some(()) => Self::from_path(output_path),
+            None => Ok(None),
+        }
+    }
+
+    /// Compile a program into a shared library, without loading it.
+    ///
+    /// ## Use
+    ///
+    /// Use this function when another process loads the library. Loading a library only to drop
+    /// it has a cost that does not depend on the program size.
+    ///
+    /// ## Locking
+    ///
+    /// The lockfile rules of [`new_into`](Self::new_into) apply. The function returns `Ok(None)`
+    /// if `output_path` is already locked.
+    pub fn compile_into(
+        program: &Program,
+        entry_points: &ContractEntryPoints,
+        sierra_version: VersionId,
+        output_path: impl Into<PathBuf>,
+        opt_level: OptLevel,
+        stats: Option<&mut Statistics>,
+    ) -> Result<Option<()>> {
+        let output_path = output_path.into();
         let lock_file = match LockFile::new(&output_path)? {
             Some(x) => x,
             None => return Ok(None),
@@ -385,7 +418,7 @@ impl AotContractExecutor {
         // when loading contracts.
         lock_file.rename(&output_path)?;
 
-        Self::from_path(output_path)
+        Ok(Some(()))
     }
 
     /// Load a program from a shared library.
