@@ -55,6 +55,7 @@ enum RuntimeBinding {
     U256SquareRoot,
     Felt252Mul,
     Felt252Div,
+    UintDivRem,
     CircuitArithOperation,
     DictIntoEntries,
     QM31Add,
@@ -91,6 +92,7 @@ impl RuntimeBinding {
             Self::U256SquareRoot => "cairo_native__u256_square_root",
             Self::Felt252Mul => "cairo_native__felt252_mul",
             Self::Felt252Div => "cairo_native__felt252_div",
+            Self::UintDivRem => "cairo_native__uint_div_rem",
             Self::CircuitArithOperation => "cairo_native__circuit_arith_operation",
             Self::DictIntoEntries => "cairo_native__dict_into_entries",
             Self::QM31Add => "cairo_native__libfunc__qm31__qm31_add",
@@ -140,6 +142,7 @@ impl RuntimeBinding {
             Self::U256SquareRoot => cairo_native__u256_square_root as *const (),
             Self::Felt252Mul => cairo_native__felt252_mul as *const (),
             Self::Felt252Div => cairo_native__felt252_div as *const (),
+            Self::UintDivRem => cairo_native__uint_div_rem as *const (),
             Self::ArenaAlloc => cairo_native__arena_alloc as *const (),
             Self::ExtendedEuclideanAlgorithm(_) | Self::CircuitArithOperation => return None,
             #[cfg(feature = "with-cheatcode")]
@@ -376,6 +379,33 @@ impl RuntimeBindingsMeta {
             OperationBuilder::new("llvm.call", location)
                 .add_operands(&[function])
                 .add_operands(&[dst_ptr, lhs_ptr, rhs_ptr])
+                .build()?,
+        ))
+    }
+
+    /// Register if necessary, then invoke `cairo_native__uint_div_rem`.
+    ///
+    /// The function divides two unsigned integers of `len` bytes. The pointers reference
+    /// little-endian buffers of `len` bytes: quotient, remainder, dividend and divisor.
+    pub fn uint_div_rem<'c, 'a>(
+        &mut self,
+        context: &'c Context,
+        module: &Module,
+        block: &'a Block<'c>,
+        [quotient_ptr, remainder_ptr, dividend_ptr, divisor_ptr]: [Value<'c, '_>; 4],
+        len: Value<'c, '_>,
+        location: Location<'c>,
+    ) -> Result<OperationRef<'c, 'a>>
+    where
+        'c: 'a,
+    {
+        let function =
+            self.build_function(context, module, block, location, RuntimeBinding::UintDivRem)?;
+
+        Ok(block.append_operation(
+            OperationBuilder::new("llvm.call", location)
+                .add_operands(&[function])
+                .add_operands(&[quotient_ptr, remainder_ptr, dividend_ptr, divisor_ptr, len])
                 .build()?,
         ))
     }
@@ -1036,6 +1066,7 @@ pub fn setup_runtime(find_symbol_ptr: impl Fn(&str) -> Option<*mut c_void>) {
         RuntimeBinding::U256SquareRoot,
         RuntimeBinding::Felt252Mul,
         RuntimeBinding::Felt252Div,
+        RuntimeBinding::UintDivRem,
         #[cfg(feature = "with-cheatcode")]
         RuntimeBinding::VtableCheatcode,
     ] {

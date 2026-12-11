@@ -80,6 +80,42 @@ pub extern "C" fn cairo_native__u256_square_root(lo: u128, hi: u128) -> u128 {
         .expect("the square root of a u256 always fits in a u128")
 }
 
+/// Compute the quotient and the remainder of two unsigned integers of `len` bytes.
+///
+/// ## Arguments
+///
+/// The four pointers reference little-endian buffers of `len` bytes. The buffers of the results
+/// can be the buffers of the operands.
+///
+/// ## Why this function exists
+///
+/// LLVM has no division for integers wider than 128 bits. LLVM expands the division into a loop
+/// that computes one bit per iteration, and expands the remainder into a second loop.
+///
+/// ## Safety
+///
+/// The pointers must be valid for `len` bytes. The divisor must not be zero.
+pub unsafe extern "C" fn cairo_native__uint_div_rem(
+    quotient: *mut u8,
+    remainder: *mut u8,
+    dividend: *const u8,
+    divisor: *const u8,
+    len: u64,
+) {
+    let len = len as usize;
+    let lhs = BigUint::from_bytes_le(std::slice::from_raw_parts(dividend, len));
+    let rhs = BigUint::from_bytes_le(std::slice::from_raw_parts(divisor, len));
+
+    let (q, r) = num_integer::Integer::div_rem(&lhs, &rhs);
+
+    for (dst, value) in [(quotient, q), (remainder, r)] {
+        let bytes = value.to_bytes_le();
+        let dst = std::slice::from_raw_parts_mut(dst, len);
+        dst[..bytes.len()].copy_from_slice(&bytes);
+        dst[bytes.len()..].fill(0);
+    }
+}
+
 /// Compute `(lhs * rhs) mod STARK_PRIME`. Each input buffer is the 32-byte
 /// little-endian *canonical* integer; the canonical product is written to `dst`.
 ///
