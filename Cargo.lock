@@ -1063,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "cairo-native"
-version = "0.9.0-rc.9"
+version = "0.9.0-rc.11"
 dependencies = [
  "aquamarine",
  "ark-ec",
@@ -1233,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "cairo-starknet-syscalls"
-version = "0.9.0-rc.9"
+version = "0.9.0-rc.11"
 dependencies = [
  "serde",
  "starknet-types-core",
@@ -1685,7 +1685,7 @@ dependencies = [
 
 [[package]]
 name = "debug_utils"
-version = "0.9.0-rc.9"
+version = "0.9.0-rc.11"
 dependencies = [
  "cairo-lang-starknet-classes",
  "clap",
@@ -3780,7 +3780,7 @@ checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 
 [[package]]
 name = "sierra-emu"
-version = "0.9.0-rc.9"
+version = "0.9.0-rc.11"
 dependencies = [
  "cairo-lang-compiler",
  "cairo-lang-filesystem",
@@ -3945,7 +3945,7 @@ dependencies = [
 
 [[package]]
 name = "starknet-native-compile"
-version = "0.9.0-rc.9"
+version = "0.9.0-rc.11"
 dependencies = [
  "anyhow",
  "cairo-lang-sierra",
@@ -4112,7 +4112,7 @@ dependencies = [
 
 [[package]]
 name = "test-utils"
-version = "0.9.0-rc.9"
+version = "0.9.0-rc.11"
 dependencies = [
  "cairo-lang-compiler",
  "cairo-lang-filesystem",
