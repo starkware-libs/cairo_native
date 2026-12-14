@@ -572,6 +572,124 @@ pub unsafe extern "C" fn cairo_native__dict_squash(
     *range_check_ptr += dict.count.saturating_sub(dict.mappings.len() as u64);
 }
 
+/// The number of factors of 2 in `STARK_PRIME - 1`.
+const SQRT_TWO_ADICITY: usize = 192;
+/// The odd factor of `STARK_PRIME - 1`: `STARK_PRIME - 1 == SQRT_ODD_FACTOR << SQRT_TWO_ADICITY`.
+const SQRT_ODD_FACTOR: u128 = (1 << 59) + 17;
+/// The number of bits in one digit of the discrete logarithm.
+const SQRT_WINDOW_BITS: usize = 8;
+/// The number of values of one digit.
+const SQRT_WINDOW_SIZE: usize = 1 << SQRT_WINDOW_BITS;
+/// The number of digits of the discrete logarithm.
+const SQRT_DIGIT_COUNT: usize = SQRT_TWO_ADICITY / SQRT_WINDOW_BITS;
+
+/// The constant tables of [`felt252_sqrt`].
+///
+/// `g` is a generator of the subgroup of order `2^SQRT_TWO_ADICITY`.
+struct Felt252SqrtTables {
+    /// `neg_powers[k][d] == g^(-d * 2^(SQRT_WINDOW_BITS * k))`.
+    neg_powers: Vec<[Felt; SQRT_WINDOW_SIZE]>,
+    /// Maps `g^(d * 2^(SQRT_TWO_ADICITY - SQRT_WINDOW_BITS))` to `d`.
+    digit_by_power: HashMap<Felt, u8>,
+}
+
+impl Felt252SqrtTables {
+    fn new() -> Self {
+        // 3 is not a square in the STARK field. Thus `3^SQRT_ODD_FACTOR` generates the subgroup.
+        let generator = Felt::THREE.pow(SQRT_ODD_FACTOR);
+        let mut base = generator
+            .inverse()
+            .expect("the generator of the subgroup is not zero");
+
+        let mut neg_powers = Vec::with_capacity(SQRT_DIGIT_COUNT);
+        for _ in 0..SQRT_DIGIT_COUNT {
+            let mut row = [Felt::ONE; SQRT_WINDOW_SIZE];
+            for d in 1..SQRT_WINDOW_SIZE {
+                row[d] = row[d - 1] * base;
+            }
+            neg_powers.push(row);
+            // `row[SQRT_WINDOW_SIZE - 1] * base == base^SQRT_WINDOW_SIZE`.
+            base *= row[SQRT_WINDOW_SIZE - 1];
+        }
+
+        // The inverse of the last row gives the elements of order `SQRT_WINDOW_SIZE`:
+        // `g^(d * 2^184) == g^(-(256 - d) * 2^184)`.
+        let last_row = &neg_powers[SQRT_DIGIT_COUNT - 1];
+        let digit_by_power = (0..SQRT_WINDOW_SIZE)
+            .map(|d| (last_row[(SQRT_WINDOW_SIZE - d) % SQRT_WINDOW_SIZE], d as u8))
+            .collect();
+
+        Self {
+            neg_powers,
+            digit_by_power,
+        }
+    }
+}
+
+lazy_static! {
+    static ref FELT252_SQRT_TABLES: Felt252SqrtTables = Felt252SqrtTables::new();
+}
+
+/// Compute a square root of `value` in the STARK field.
+///
+/// Returns `None` if `value` is not a square. The sign of the result is not specified.
+///
+/// ## Algorithm
+///
+/// `STARK_PRIME - 1` has 192 factors of 2. The Tonelli-Shanks algorithm then needs thousands of
+/// multiplications. This function computes the discrete logarithm of `value^SQRT_ODD_FACTOR` in
+/// the subgroup of order `2^192` one byte at a time, with constant tables. The cost is
+/// approximately 600 multiplications.
+pub fn felt252_sqrt(value: &Felt) -> Option<Felt> {
+    if *value == Felt::ZERO {
+        return Some(Felt::ZERO);
+    }
+    let tables = &*FELT252_SQRT_TABLES;
+
+    // `candidate^2 == value * tail`, and `tail` is in the subgroup of order `2^192`.
+    let half_power = value.pow((SQRT_ODD_FACTOR - 1) / 2);
+    let candidate = value * half_power;
+    let tail = candidate * half_power;
+
+    // `tail_powers[k] == tail^(2^(SQRT_WINDOW_BITS * k))`.
+    let mut tail_powers = [tail; SQRT_DIGIT_COUNT];
+    for k in 1..SQRT_DIGIT_COUNT {
+        let mut power = tail_powers[k - 1];
+        for _ in 0..SQRT_WINDOW_BITS {
+            power = power * power;
+        }
+        tail_powers[k] = power;
+    }
+
+    // Find the digits of `log`, where `tail == g^log`. The least significant digit comes first.
+    // To find digit `i`, remove the known digits from `tail` and raise the result to a power
+    // that leaves an element of order `SQRT_WINDOW_SIZE`.
+    let mut digits = [0u8; SQRT_DIGIT_COUNT];
+    for i in 0..SQRT_DIGIT_COUNT {
+        let shift = SQRT_DIGIT_COUNT - 1 - i;
+        let mut power = tail_powers[shift];
+        for j in 0..i {
+            power *= tables.neg_powers[shift + j][digits[j] as usize];
+        }
+        digits[i] = *tables.digit_by_power.get(&power)?;
+    }
+
+    // `value` is a square only if `log` is even.
+    if digits[0] & 1 == 1 {
+        return None;
+    }
+
+    // Multiply `candidate` by `g^(-log / 2)`.
+    let mut root = candidate;
+    for j in 0..SQRT_DIGIT_COUNT {
+        let carry = digits
+            .get(j + 1)
+            .map_or(0, |next| (next & 1) << (SQRT_WINDOW_BITS - 1));
+        root *= tables.neg_powers[j][((digits[j] >> 1) | carry) as usize];
+    }
+    Some(root)
+}
+
 /// Compute `ec_point_from_x_nz(x)` and store it.
 ///
 /// # Panics
@@ -594,9 +712,10 @@ pub unsafe extern "C" fn cairo_native__libfunc__ec__ec_point_from_x_nz(
     let alpha_x_plus_beta = x + BETA;
     let rhs = x3 + alpha_x_plus_beta;
     // https://github.com/starkware-libs/cairo/blob/9b603b88c2e5a98eec1bb8f323260b7765e94911/crates/cairo-lang-runner/src/casm_run/mod.rs#L1825
-    let y = rhs
-        .sqrt()
-        .unwrap_or_else(|| (Felt::THREE * rhs).sqrt().unwrap());
+    // If `rhs` is not a square, no point has this `x` coordinate.
+    let Some(y) = felt252_sqrt(&rhs) else {
+        return false;
+    };
     let y = y.min(-y);
 
     match AffinePoint::new(x, y) {
@@ -1057,6 +1176,32 @@ pub fn as_cairo_short_string_ex(value: &Felt, length: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    proptest::proptest! {
+        /// The fast square root must agree with the reference square root, up to the sign.
+        #[test]
+        fn felt252_sqrt_matches_reference(bytes in proptest::prelude::any::<[u8; 32]>(), square in proptest::prelude::any::<bool>()) {
+            let value = Felt::from_bytes_le(&bytes);
+            let value = if square { value * value } else { value };
+
+            let expected = value.sqrt().map(|y| y.min(-y));
+            let actual = felt252_sqrt(&value).map(|y| y.min(-y));
+            println!("value = {value:#x}, expected = {expected:?}, actual = {actual:?}");
+            proptest::prop_assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn felt252_sqrt_edge_cases() {
+        assert_eq!(felt252_sqrt(&Felt::ZERO), Some(Felt::ZERO));
+        assert_eq!(felt252_sqrt(&Felt::THREE), None);
+        for value in [Felt::ONE, Felt::from(4), Felt::MAX, Felt::MAX * Felt::MAX] {
+            let expected = value.sqrt().map(|y| y.min(-y));
+            let actual = felt252_sqrt(&value).map(|y| y.min(-y));
+            println!("value = {value:#x}, expected = {expected:?}, actual = {actual:?}");
+            assert_eq!(actual, expected);
+        }
+    }
+
     use super::*;
     use std::{
         env, fs,
