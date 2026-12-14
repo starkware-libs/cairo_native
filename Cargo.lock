@@ -1065,6 +1065,7 @@ dependencies = [
  "cairo-lang-starknet-classes",
  "cairo-lang-utils",
  "cairo-starknet-syscalls",
+ "cairo-vm",
  "criterion",
  "educe 0.5.11",
  "itertools 0.14.0",

@@ -777,7 +777,11 @@ impl AotContractExecutor {
         // Get the blake call count from the global counter (blake doesn't have a buffer-based counter
         // like other builtins, so it's tracked globally via the blake libfuncs on each invocation)
         builtin_stats.blake = BLAKE_CALL_COUNT.with(|c| c.get()) as usize;
-        let (vm_steps, vm_memory_holes) = VM_RESOURCES.replace(outer_vm_resources);
+        // Without a VM resource table, only the runtime adds costs. The sum is then not a VM value.
+        let (vm_steps, vm_memory_holes) = match VM_RESOURCES.replace(outer_vm_resources) {
+            resources if self.has_vm_resources() => resources,
+            _ => (0, 0),
+        };
         drop(invocation_guard);
 
         #[cfg(feature = "with-mem-tracing")]

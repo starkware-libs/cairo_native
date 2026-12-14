@@ -26,6 +26,11 @@
 //! leaves holes. [`ResponseAnalysis`] follows the result variables of each function. It adds the
 //! result cells as holes at the syscall and removes them at the first store.
 //!
+//! ## Costs that the runtime counts
+//!
+//! The helper code of `felt252_dict_squash` has loops, so its cost depends on the dictionary. The
+//! analysis does not enter that code. The runtime computes its cost at each squash.
+//!
 //! ## Soundness
 //!
 //! The table holds a cost only when the cost is the same for every execution. If the state of a
@@ -73,8 +78,14 @@ const FLAG_AP_ADD1: u64 = 1 << 11;
 const FLAG_CALL: u64 = 1 << 12;
 const FLAG_RET: u64 = 1 << 13;
 const FLAG_ASSERT_EQ: u64 = 1 << 14;
-/// Number of flag bits. A set bit above them selects an opcode extension.
-const FLAG_COUNT: u32 = 15;
+/// Bit position of the opcode extension in an instruction word.
+const OPCODE_EXTENSION_SHIFT: u32 = 63;
+/// Largest opcode extension that the VM decodes. The extensions are Blake, Blake with
+/// finalization, and QM31.
+const MAX_OPCODE_EXTENSION: u128 = 3;
+/// Libfunc whose helper code has a cost that depends on the dictionary. The runtime counts the
+/// helper code, see `dict_squash_vm_cost` in the runtime.
+const DICT_SQUASH: &str = "felt252_dict_squash";
 
 /// Reason why a contract has no VM resource table.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -219,6 +230,8 @@ struct StatementInfo {
     /// Target statement of each branch. Empty for a return statement.
     targets: Vec<usize>,
     is_return: bool,
+    /// The runtime counts the helper functions of the statement.
+    runtime_helpers: bool,
 }
 
 /// Analysis of the stack holes of one program.
@@ -251,6 +264,12 @@ impl<'a> StackAnalysis<'a> {
         if statement_offsets.len() != program.statements.len() {
             return Err(VmResourcesError::MalformedInput);
         }
+        let runtime_helper_libfuncs: HashSet<_> = program
+            .libfunc_declarations
+            .iter()
+            .filter(|declaration| declaration.long_id.generic_id.0 == DICT_SQUASH)
+            .map(|declaration| &declaration.id)
+            .collect();
         let statements: Vec<StatementInfo> = program
             .statements
             .iter()
@@ -269,12 +288,14 @@ impl<'a> StackAnalysis<'a> {
                         })
                         .collect(),
                     is_return: false,
+                    runtime_helpers: runtime_helper_libfuncs.contains(&invocation.libfunc_id),
                 },
                 Statement::Return(_) => StatementInfo {
                     start,
                     end,
                     targets: Vec::new(),
                     is_return: true,
+                    runtime_helpers: false,
                 },
             })
             .collect();
@@ -341,14 +362,17 @@ impl<'a> StackAnalysis<'a> {
         let unsupported = VmResourcesError::UnsupportedInstruction(pc);
         // The word after the program is the `ret` that blockifier appends.
         let word = match self.bytecode.get(pc) {
-            Some(word) => word.to_u64().ok_or(unsupported.clone())?,
-            None if pc == self.bytecode.len() => RET_INSTRUCTION,
+            Some(word) => word.to_u128().ok_or(unsupported.clone())?,
+            None if pc == self.bytecode.len() => u128::from(RET_INSTRUCTION),
             None => return Err(unsupported),
         };
-        let flags = word >> FLAGS_SHIFT;
-        if flags >> FLAG_COUNT != 0 {
+        if word >> OPCODE_EXTENSION_SHIFT > MAX_OPCODE_EXTENSION {
             return Err(unsupported);
         }
+        // An instruction with an opcode extension addresses its operands and changes `ap` in the
+        // same way as a plain instruction. Only the plain part of the word matters.
+        let word = (word & ((1 << OPCODE_EXTENSION_SHIFT) - 1)) as u64;
+        let flags = word >> FLAGS_SHIFT;
         let offset = |shift: u32| ((word >> shift) & 0xffff) as i64 - OFFSET_BIAS;
         let has_imm = flags & FLAG_OP1_IMM != 0;
         let imm = if has_imm {
@@ -411,6 +435,18 @@ impl<'a> StackAnalysis<'a> {
             .partition_point(|index| self.statements[*index].start <= pc);
         let index = *self.code.get(position.checked_sub(1)?)?;
         (pc < self.statements[index].end).then_some(index)
+    }
+
+    /// Return true when the runtime counts the cost of the helper function at `entry`.
+    ///
+    /// The cost of such a helper depends on run-time data. The analysis does not enter it. The
+    /// change of `ap` is unknown after the call, so each cell of the helper frame counts as
+    /// accessed here. The runtime adds the holes of the helper frame.
+    fn is_runtime_helper(&self, entry: usize) -> bool {
+        !self.function_entries.contains(&entry)
+            && self
+                .statement_at(entry)
+                .is_some_and(|index| self.statements[index].runtime_helpers)
     }
 
     fn jump_target(pc: usize, imm: Option<i64>) -> Result<usize, VmResourcesError> {
@@ -563,6 +599,9 @@ impl<'a> StackAnalysis<'a> {
         if let Some(change) = self.ap_changes.get(&entry) {
             return Ok(*change);
         }
+        if self.is_runtime_helper(entry) {
+            return Ok(None);
+        }
         if !self.in_progress.insert(entry) {
             return Ok(None);
         }
@@ -660,8 +699,9 @@ impl<'a> StackAnalysis<'a> {
             };
             if instruction.call {
                 let callee = Self::jump_target(pc, instruction.imm)?;
-                // A Sierra function counts its own instructions.
-                if !self.function_entries.contains(&callee) {
+                // A Sierra function counts its own instructions. The runtime counts a runtime
+                // helper.
+                if !self.function_entries.contains(&callee) && !self.is_runtime_helper(callee) {
                     if !self.instruction(callee)?.ret {
                         return Err(VmResourcesError::UnsupportedHelper(index));
                     }
@@ -797,6 +837,10 @@ impl<'a> ResponseAnalysis<'a> {
                 "store_temp" | "store_local" => ResponseUse::Store,
                 "drop" => ResponseUse::Drop,
                 "dup" | "rename" | "snapshot_take" | "enum_init" => ResponseUse::Copy,
+                // The compiler emits no code for these casts. The result is the same cell.
+                "class_hash_to_felt252"
+                | "contract_address_to_felt252"
+                | "storage_address_to_felt252" => ResponseUse::Copy,
                 "struct_construct" => ResponseUse::Construct(
                     libfunc()?
                         .param_signatures()
@@ -1193,8 +1237,11 @@ mod tests {
     }
 
     #[test]
-    fn opcode_extensions_are_rejected() {
-        let bytecode = words(&[&[1 << 63], &[RET_INSTRUCTION]]);
+    fn unknown_opcode_extensions_are_rejected() {
+        let bytecode = vec![
+            BigUint::from((MAX_OPCODE_EXTENSION + 1) << OPCODE_EXTENSION_SHIFT),
+            BigUint::from(RET_INSTRUCTION),
+        ];
         assert_eq!(
             VmResourceTable::build(&program(), &bytecode, &[(0, 0), (0, 1), (1, 2)]),
             Err(VmResourcesError::UnsupportedInstruction(0))

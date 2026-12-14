@@ -52,6 +52,7 @@ cairo-lang-starknet-classes = "~2.22.0-rc.0"
 cairo-lang-test-plugin = "~2.22.0-rc.0"
 cairo-lang-test-runner = "~2.22.0-rc.0"
 cairo-lang-utils = "~2.22.0-rc.0"
+cairo-vm = "3.2.0"
 cairo-native-bin-utils.path = "binaries/cairo-native-bin-utils"
 cairo-native = { path = ".", version = "0.9.0-rc.9" }
 cairo-starknet-syscalls = { path = "cairo-starknet-syscalls", version = "0.9.0-rc.9" }
@@ -190,6 +191,7 @@ starknet-curve.workspace = true
 lambdaworks-math.workspace = true
 
 [dev-dependencies]
+cairo-vm.workspace = true
 cairo-lang-compiler.workspace = true
 cairo-lang-filesystem.workspace = true
 cairo-lang-runner.workspace = true

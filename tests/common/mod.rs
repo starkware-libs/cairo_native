@@ -9,6 +9,7 @@ use cairo_lang_compiler::{
 };
 use cairo_lang_filesystem::{db::init_dev_corelib, ids::CrateInput};
 use cairo_lang_runner::{
+    casm_run::{build_cairo_runner, hint_to_hint_params, CairoHintProcessor},
     Arg, RunResultStarknet, RunResultValue, RunnerError, SierraCasmRunner, StarknetState,
 };
 use cairo_lang_sierra::{
@@ -30,8 +31,10 @@ use cairo_lang_starknet::{
     starknet_plugin_suite,
 };
 use cairo_lang_starknet_classes::{
-    casm_contract_class::ENTRY_POINT_COST, contract_class::ContractClass,
+    casm_contract_class::{CasmContractClass, ENTRY_POINT_COST},
+    contract_class::ContractClass,
 };
+use cairo_lang_utils::unordered_hash_map::UnorderedHashMap;
 use cairo_native::{
     context::NativeContext,
     execution_result::{ContractExecutionResult, ExecutionResult},
@@ -39,6 +42,10 @@ use cairo_native::{
     starknet::{DummySyscallHandler, StarknetSyscallHandler},
     utils::{find_entry_point_by_idx, testing::load_program_and_runner, HALF_PRIME, PRIME},
     OptLevel, Value,
+};
+use cairo_vm::{
+    types::{builtin_name::BuiltinName, relocatable::MaybeRelocatable},
+    vm::runners::cairo_runner::{CairoArg, RunResources},
 };
 use lambdaworks_math::{
     field::{
@@ -365,6 +372,160 @@ pub fn run_vm_contract(
         RunResultValue::Panic(values) => {
             panic!("VM contract execution panicked: {:?}", values)
         }
+    }
+}
+
+/// The `ret` instruction. Blockifier loads one `ret` after the program.
+const RET_INSTRUCTION: u64 = 0x208b_7fff_7fff_7ffe;
+/// Number of cells that blockifier loads after the program: one `ret` and the pointer to the
+/// builtin costs.
+const PROGRAM_EXTRA_DATA_LENGTH: usize = 2;
+/// Number of builtin costs that the VM run loads. The costs do not change the steps.
+const BUILTIN_COST_COUNT: usize = 7;
+/// Number of return cells of a contract entry point after the builtins: the gas, the syscall
+/// pointer, the failure flag and the two ends of the return data.
+const ENTRY_POINT_RETURN_CELLS: usize = 5;
+
+/// VM resources of one contract call that makes no syscall.
+#[derive(Debug, PartialEq, Eq)]
+pub struct VmCallResources {
+    pub steps: u64,
+    pub memory_holes: u64,
+    pub failure_flag: bool,
+}
+
+/// Run a contract entry point on the Cairo VM and return the resources that the VM reports.
+///
+/// The run follows the blockifier: the same entry point arguments, the same extra program
+/// data, and the same cells marked as accessed before the VM counts the memory holes.
+pub fn run_vm_contract_resources(
+    class: &ContractClass,
+    selector: &BigUint,
+    args: &[Felt],
+) -> VmCallResources {
+    let extracted = class
+        .extract_sierra_program(false)
+        .expect("failed to extract sierra program from contract");
+    let casm = CasmContractClass::from_contract_class(class.clone(), extracted, false, usize::MAX)
+        .expect("failed to compile the contract to CASM");
+    let entry_point = casm
+        .entry_points_by_type
+        .external
+        .iter()
+        .find(|entry_point| entry_point.selector == *selector)
+        .expect("entry point with given selector not found");
+    let builtins: Vec<BuiltinName> = entry_point
+        .builtins
+        .iter()
+        .map(|name| BuiltinName::from_str(name).expect("unknown builtin"))
+        .collect();
+
+    let mut hints_dict = HashMap::new();
+    let mut string_to_hint = UnorderedHashMap::default();
+    for (offset, hints) in &casm.hints {
+        hints_dict.insert(*offset, hints.iter().map(hint_to_hint_params).collect());
+        for hint in hints {
+            string_to_hint.insert(hint.representing_string(), hint.clone());
+        }
+    }
+    let data: Vec<MaybeRelocatable> = casm
+        .bytecode
+        .iter()
+        .map(|word| Felt::from(&word.value).into())
+        .collect();
+    let program_length = data.len();
+    let mut runner =
+        build_cairo_runner(data, Vec::new(), hints_dict).expect("failed to build the runner");
+    runner
+        .initialize_function_runner_cairo_1(&builtins)
+        .expect("failed to initialize the runner");
+
+    let builtin_costs = runner.vm.add_memory_segment();
+    runner
+        .vm
+        .load_data(builtin_costs, &vec![Felt::ZERO.into(); BUILTIN_COST_COUNT])
+        .unwrap();
+    let program_end = (runner.program_base.unwrap() + program_length).unwrap();
+    runner
+        .vm
+        .load_data(
+            program_end,
+            &[Felt::from(RET_INSTRUCTION).into(), builtin_costs.into()],
+        )
+        .unwrap();
+    let calldata: Vec<MaybeRelocatable> = args.iter().map(|arg| (*arg).into()).collect();
+    let calldata_start = runner.vm.add_memory_segment();
+    let calldata_end = runner.vm.load_data(calldata_start, &calldata).unwrap();
+    let syscall_segment = runner.vm.add_memory_segment();
+
+    let mut entry_point_args: Vec<CairoArg> = builtins
+        .iter()
+        .flat_map(|name| {
+            runner
+                .vm
+                .get_builtin_runners()
+                .iter()
+                .find(|builtin| builtin.name() == *name)
+                .expect("the runner has every builtin of the entry point")
+                .initial_stack()
+        })
+        .map(CairoArg::Single)
+        .collect();
+    entry_point_args.extend(
+        [
+            Felt::from(u64::MAX).into(),
+            syscall_segment.into(),
+            calldata_start.into(),
+            calldata_end.into(),
+        ]
+        .map(CairoArg::Single),
+    );
+
+    let mut hint_processor = CairoHintProcessor {
+        runner: None,
+        user_args: Vec::new(),
+        string_to_hint,
+        starknet_state: StarknetState::default(),
+        run_resources: RunResources::default(),
+        syscalls_used_resources: Default::default(),
+        no_temporary_segments: true,
+        markers: Vec::new(),
+        panic_traceback: Vec::new(),
+    };
+    runner
+        .run_from_entrypoint(
+            entry_point.offset,
+            &entry_point_args.iter().collect::<Vec<_>>(),
+            true,
+            Some(program_length + PROGRAM_EXTRA_DATA_LENGTH),
+            &mut hint_processor,
+        )
+        .expect("failed to run the contract on the VM");
+
+    // Blockifier marks the extra program data, the entry point arguments and its read-only
+    // segments as accessed.
+    let arguments = (runner.get_initial_fp().unwrap() - (entry_point_args.len() + 2)).unwrap();
+    for (base, length) in [
+        (program_end, PROGRAM_EXTRA_DATA_LENGTH),
+        (arguments, entry_point_args.len()),
+        (builtin_costs, BUILTIN_COST_COUNT),
+        (calldata_start, calldata.len()),
+    ] {
+        runner
+            .vm
+            .mark_address_range_as_accessed(base, length)
+            .unwrap();
+    }
+
+    let resources = runner.get_execution_resources().unwrap();
+    let return_values = runner
+        .vm
+        .get_return_values(ENTRY_POINT_RETURN_CELLS)
+        .unwrap();
+    VmCallResources {
+        steps: resources.n_steps as u64,
+        memory_holes: resources.n_memory_holes as u64,
+        failure_flag: return_values[2] != Felt::ZERO.into(),
     }
 }
 

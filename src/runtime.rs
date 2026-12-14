@@ -611,6 +611,62 @@ pub unsafe extern "C" fn cairo_native__dict_into_entries(
     *array_ptr = arr;
 }
 
+/// VM cost of the helper code of `felt252_dict_squash` for a dictionary with no access, as
+/// (steps, memory holes).
+const DICT_SQUASH_EMPTY_VM_COST: (u64, i64) = (37, 2);
+/// VM cost of the helper code of `felt252_dict_squash` that does not depend on the accesses, as
+/// (steps, memory holes).
+const DICT_SQUASH_BASE_VM_COST: (u64, i64) = (36, 1);
+/// VM steps of the helper code for each key.
+const DICT_SQUASH_KEY_VM_STEPS: u64 = 31;
+/// VM steps of the helper code for each access after the first access of a key.
+const DICT_SQUASH_REPEATED_ACCESS_VM_STEPS: u64 = 9;
+/// VM steps that the helper code saves when a key does not fit in 128 bits. The helper then
+/// does not range check the first key.
+const DICT_SQUASH_BIG_KEYS_SAVED_VM_STEPS: u64 = 2;
+/// Added VM cost of the order check of two adjacent big keys `a < b`, as (steps, memory holes).
+/// The check uses two of the arcs `0 -> a`, `a -> b` and `b -> PRIME - 1`. The second value is
+/// the cost when the check does not use the last arc.
+const DICT_SQUASH_BIG_KEY_PAIR_VM_COSTS: [(u64, i64); 2] = [(15, 0), (13, 1)];
+
+/// Return the VM steps and the VM memory holes of the helper code of `felt252_dict_squash`.
+///
+/// The helper code is the CASM code that the squash statement calls. The cost table of the
+/// contract counts the rest of the statement.
+///
+/// ## Derivation
+///
+/// The values come from the instructions on each path of the helper code. The helper code is
+/// the same in each contract. The test `test_contract_vm_resources` compares the result with
+/// the Cairo VM.
+fn dict_squash_vm_cost(dict: &FeltDict) -> (u64, i64) {
+    if dict.count == 0 {
+        return DICT_SQUASH_EMPTY_VM_COST;
+    }
+    let unique_keys = dict.mappings.len() as u64;
+    let (mut steps, mut holes) = DICT_SQUASH_BASE_VM_COST;
+    steps += DICT_SQUASH_KEY_VM_STEPS * unique_keys
+        + DICT_SQUASH_REPEATED_ACCESS_VM_STEPS * dict.count.saturating_sub(unique_keys);
+
+    let u128_max = Felt::from(u128::MAX);
+    if dict.mappings.keys().any(|key| *key > u128_max) {
+        steps -= DICT_SQUASH_BIG_KEYS_SAVED_VM_STEPS;
+        let mut keys: Vec<&Felt> = dict.mappings.keys().collect();
+        keys.sort_unstable();
+        for pair in keys.windows(2) {
+            let (low, high) = (*pair[0], *pair[1]);
+            // The VM does not use the longest arc. The last arc wins a tie.
+            let last_arc = Felt::MAX - high;
+            let last_arc_is_longest = last_arc >= low && last_arc >= high - low;
+            let (pair_steps, pair_holes) =
+                DICT_SQUASH_BIG_KEY_PAIR_VM_COSTS[usize::from(last_arc_is_longest)];
+            steps += pair_steps;
+            holes += pair_holes;
+        }
+    }
+    (steps, holes)
+}
+
 /// Simulates the felt252_dict_squash libfunc.
 ///
 /// # Safety
@@ -623,6 +679,10 @@ pub unsafe extern "C" fn cairo_native__dict_squash(
     gas_ptr: &mut u64,
 ) {
     let dict = &*dict_ptr;
+
+    // A contract without a VM resource table does not read the VM resources.
+    let (vm_steps, vm_holes) = dict_squash_vm_cost(dict);
+    cairo_native__vm_resources_add(vm_steps, vm_holes);
 
     *gas_ptr +=
         (dict.count.saturating_sub(dict.mappings.len() as u64)) * *DICT_GAS_REFUND_PER_ACCESS;

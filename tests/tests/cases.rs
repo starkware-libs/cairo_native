@@ -248,26 +248,25 @@ fn test_blake_builtin_counter() {
     );
 }
 
-/// Contracts that run with a VM resource table return the same values and report a cost.
+/// Hexadecimal form of `PRIME - 1`, the largest dictionary key.
+const MAX_KEY: &str = "0x800000000000011000000000000000000000000000000000000000000000000";
+/// Hexadecimal form of `PRIME - 2`.
+const MAX_KEY_MINUS_1: &str = "0x800000000000010ffffffffffffffffffffffffffffffffffffffffffffffff";
+/// Hexadecimal form of `2 ** 128`, the smallest key that takes the big key path of the squash.
+const SMALLEST_BIG_KEY: &str = "0x100000000000000000000000000000000";
+
+/// Run a contract with a VM resource table and compare the counted cost with the Cairo VM.
 ///
-/// The comparison of the counts with the Cairo VM needs the Starknet entry point runner, so it
-/// runs in the blockifier.
-#[test_case("contracts/cairo_vm/divmod.contract.json", &[100, 10])]
-#[test_case("contracts/cairo_vm/factorial.contract.json", &[10])]
-#[test_case("contracts/cairo_vm/fib.contract.json", &[10, 10, 10])]
-#[test_case("contracts/cairo_vm/less_than.contract.json", &[10])]
-#[test_case("contracts/cairo_vm/linear_split.contract.json", &[10])]
-#[test_case("contracts/cairo_vm/u256_sqrt.contract.json", &[100])]
-#[test_case("contracts/cairo_vm/uint512_div_mod.contract.json", &[])]
-#[test_case("contracts/cairo_vm/widemul128.contract.json", &[100, 100])]
-fn test_contract_vm_resources(name: &str, args: &[u128]) {
+/// The function also checks that the table does not change the results of the contract.
+fn assert_vm_resources(name: &str, args: &[Felt]) {
+    use crate::common::run_vm_contract_resources;
     use cairo_native::{
         executor::AotContractExecutor, metadata::vm_resources::VmResourceTable, OptLevel,
     };
 
-    let args = args.iter().map(|&arg| Felt::from(arg)).collect_vec();
     let contract = load_contract(name);
-    let selector = Felt::from(&contract.entry_points_by_type.external[0].selector);
+    let entry_point = &contract.entry_points_by_type.external[0];
+    let selector = Felt::from(&entry_point.selector);
     let extracted = contract.extract_sierra_program(false).unwrap();
 
     let run = |table: Option<VmResourceTable>| {
@@ -287,7 +286,7 @@ fn test_contract_vm_resources(name: &str, args: &[u128]) {
             .unwrap()
             .unwrap();
         let result = executor
-            .run(selector, &args, u64::MAX, None, DummySyscallHandler)
+            .run(selector, args, u64::MAX, None, DummySyscallHandler)
             .unwrap();
         (executor.has_vm_resources(), result)
     };
@@ -301,25 +300,79 @@ fn test_contract_vm_resources(name: &str, args: &[u128]) {
         Err(error) => panic!("{name}: no VM resource table: {error}"),
     };
     let (has_counters, counted) = run(Some(table));
-    println!(
-        "{name}: steps {} holes {}",
-        counted.vm_steps, counted.vm_memory_holes
-    );
     assert!(has_counters);
-    assert!(counted.vm_steps > 0, "{name}: no VM step was counted");
     assert_eq!(plain.return_values, counted.return_values);
     assert_eq!(plain.failure_flag, counted.failure_flag);
     assert_eq!(plain.remaining_gas, counted.remaining_gas);
+
+    let vm = run_vm_contract_resources(&contract, &entry_point.selector, args);
+    println!(
+        "{name} {args:?}: native steps {} holes {}, VM {vm:?}",
+        counted.vm_steps, counted.vm_memory_holes
+    );
+    assert_eq!(
+        (
+            counted.vm_steps,
+            counted.vm_memory_holes,
+            counted.failure_flag
+        ),
+        (vm.steps, vm.memory_holes, vm.failure_flag),
+        "{name}: the counted cost is not the VM cost"
+    );
 }
 
-/// A contract whose VM cost has no rule is rejected, and never compiled with wrong counters.
-#[test]
-fn test_contract_without_vm_resources() {
-    use cairo_native::metadata::vm_resources::{VmResourceTable, VmResourcesError};
+/// Contracts that run with a VM resource table report the steps and the memory holes of the VM.
+#[test_case("contracts/cairo_vm/alloc_segment.contract.json", &[])]
+#[test_case("contracts/cairo_vm/assert_le_find_small_arcs.contract.json", &[])]
+#[test_case("contracts/cairo_vm/dict_test.contract.json", &[])]
+#[test_case("contracts/cairo_vm/divmod.contract.json", &[100, 10])]
+#[test_case("contracts/cairo_vm/factorial.contract.json", &[10])]
+#[test_case("contracts/cairo_vm/felt252_dict_entry_init.contract.json", &[])]
+#[test_case("contracts/cairo_vm/felt252_dict_entry_update.contract.json", &[])]
+#[test_case("contracts/cairo_vm/felt_252_dict.contract.json", &[])]
+#[test_case("contracts/cairo_vm/fib.contract.json", &[10, 10, 10])]
+#[test_case("contracts/cairo_vm/get_segment_arena_index.contract.json", &[])]
+#[test_case("contracts/cairo_vm/init_squash_data.contract.json", &[10])]
+#[test_case("contracts/cairo_vm/linear_split.contract.json", &[10])]
+#[test_case("contracts/cairo_vm/should_skip_squash_loop.contract.json", &[])]
+#[test_case("contracts/cairo_vm/less_than.contract.json", &[10])]
+#[test_case("contracts/cairo_vm/u128_sqrt.contract.json", &[100])]
+#[test_case("contracts/cairo_vm/u16_sqrt.contract.json", &[100])]
+#[test_case("contracts/cairo_vm/u256_sqrt.contract.json", &[100])]
+#[test_case("contracts/cairo_vm/u32_sqrt.contract.json", &[100])]
+#[test_case("contracts/cairo_vm/u64_sqrt.contract.json", &[100])]
+#[test_case("contracts/cairo_vm/u8_sqrt.contract.json", &[100])]
+#[test_case("contracts/cairo_vm/uint512_div_mod.contract.json", &[])]
+#[test_case("contracts/cairo_vm/widemul128.contract.json", &[100, 100])]
+#[test_case("contracts/cairo_vm/field_sqrt.contract.json", &[])]
+#[test_case("contracts/cairo_vm/random_ec_point.contract.json", &[])]
+#[test_case("contracts/cairo_vm/alloc_constant_size.contract.json", &[10, 10, 10])]
+#[test_case("contracts/cairo_vm/heavy_blake2s.contract.json", &[])]
+#[test_case("contracts/cairo_vm/dict_squash.contract.json", &[0]; "dict_squash_no_key")]
+fn test_contract_vm_resources(name: &str, args: &[u128]) {
+    let args = args.iter().map(|&arg| Felt::from(arg)).collect_vec();
+    assert_vm_resources(name, &args);
+}
 
-    // The Blake opcodes have no cost rule in the table.
-    let contract = load_contract("contracts/cairo_vm/heavy_blake2s.contract.json");
-    let error = VmResourceTable::from_contract_class(&contract).unwrap_err();
-    println!("heavy_blake2s: {error}");
-    assert!(matches!(error, VmResourcesError::UnsupportedInstruction(_)));
+/// The squash of a dictionary reports the VM cost for each path of the squash code.
+///
+/// The cases cover repeated accesses, keys that do not fit in 128 bits, and each of the three
+/// arcs that the order check of two big keys can exclude.
+#[test_case(&["5"]; "one small key")]
+#[test_case(&["5", "7", "5", "5", "9", "7"]; "repeated small keys")]
+#[test_case(&[SMALLEST_BIG_KEY]; "one big key")]
+#[test_case(&[SMALLEST_BIG_KEY, "1"]; "last arc excluded")]
+#[test_case(&[MAX_KEY, SMALLEST_BIG_KEY]; "middle arc excluded")]
+#[test_case(&[MAX_KEY, MAX_KEY_MINUS_1]; "first arc excluded")]
+#[test_case(&[MAX_KEY, "1", SMALLEST_BIG_KEY, MAX_KEY_MINUS_1, "1", MAX_KEY, "0", MAX_KEY]; "each arc with repeated keys")]
+fn test_dict_squash_vm_resources(keys: &[&str]) {
+    let mut args = vec![Felt::from(keys.len())];
+    args.extend(keys.iter().map(|key| {
+        if key.starts_with("0x") {
+            Felt::from_hex_unchecked(key)
+        } else {
+            Felt::from_dec_str(key).unwrap()
+        }
+    }));
+    assert_vm_resources("contracts/cairo_vm/dict_squash.contract.json", &args);
 }
