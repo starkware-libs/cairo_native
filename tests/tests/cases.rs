@@ -354,6 +354,30 @@ fn test_contract_vm_resources(name: &str, args: &[u128]) {
     assert_vm_resources(name, &args);
 }
 
+/// The table of a class applies only to the CASM bytecode that the VM executes.
+#[test]
+fn test_vm_resources_require_the_executed_bytecode() {
+    use cairo_lang_starknet_classes::casm_contract_class::CasmContractClass;
+    use cairo_native::metadata::vm_resources::{VmResourceTable, VmResourcesError};
+
+    let contract = load_contract("contracts/cairo_vm/fib.contract.json");
+    let extracted = contract.extract_sierra_program(false).unwrap();
+    let mut casm =
+        CasmContractClass::from_contract_class(contract.clone(), extracted, false, usize::MAX)
+            .unwrap();
+
+    VmResourceTable::from_contract_class_for_casm(&contract, &casm)
+        .expect("the table must accept the CASM class of the same compilation");
+
+    casm.bytecode[0].value += 1u32;
+    let error = VmResourceTable::from_contract_class_for_casm(&contract, &casm)
+        .expect_err("the table must reject a CASM class with other bytecode");
+    assert!(
+        matches!(error, VmResourcesError::BytecodeMismatch),
+        "unexpected error: {error}"
+    );
+}
+
 /// The squash of a dictionary reports the VM cost for each path of the squash code.
 ///
 /// The cases cover repeated accesses, keys that do not fit in 128 bits, and each of the three

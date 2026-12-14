@@ -70,6 +70,9 @@ pub enum VmResourcesError {
     VariableCost(usize),
     #[error("the statement offsets do not match the program")]
     MalformedInput,
+    /// The compiled CASM bytecode is not the bytecode that the VM executes.
+    #[error("the compiled CASM bytecode is not equal to the executed CASM bytecode")]
+    BytecodeMismatch,
 }
 
 /// Cost of one path through a statement.
@@ -121,8 +124,31 @@ impl VmResourceTable {
 
     /// Build the table of a contract class. The function compiles the class to CASM.
     ///
-    /// The result is valid only when the VM executes the CASM of the same compiler version.
+    /// The result is valid only when the VM executes the CASM of the same compiler version. Use
+    /// [`from_contract_class_for_casm`](Self::from_contract_class_for_casm) when the CASM class
+    /// that the VM executes is available.
     pub fn from_contract_class(class: &ContractClass) -> Result<Self, VmResourcesError> {
+        Self::from_compilation(class, None)
+    }
+
+    /// Build the table of a contract class for the CASM class `executed` that the VM executes.
+    ///
+    /// The function compiles the class to CASM. If the bytecode is not equal to the bytecode of
+    /// `executed`, the costs do not apply and the function returns
+    /// [`VmResourcesError::BytecodeMismatch`]. A CASM class from another compiler version is an
+    /// example.
+    pub fn from_contract_class_for_casm(
+        class: &ContractClass,
+        executed: &CasmContractClass,
+    ) -> Result<Self, VmResourcesError> {
+        Self::from_compilation(class, Some(executed))
+    }
+
+    /// Compile `class` to CASM and build the table. With `executed`, require equal bytecode.
+    fn from_compilation(
+        class: &ContractClass,
+        executed: Option<&CasmContractClass>,
+    ) -> Result<Self, VmResourcesError> {
         let invalid = |error: &dyn std::fmt::Display| VmResourcesError::Registry(error.to_string());
         let extracted = class
             .extract_sierra_program(false)
@@ -135,6 +161,9 @@ impl VmResourceTable {
             usize::MAX,
         )
         .map_err(|e| invalid(&e))?;
+        if executed.is_some_and(|executed| executed.bytecode != casm.bytecode) {
+            return Err(VmResourcesError::BytecodeMismatch);
+        }
         let bytecode: Vec<BigUint> = casm.bytecode.into_iter().map(|word| word.value).collect();
         let offsets: Vec<(usize, usize)> = debug_info
             .sierra_statement_info
