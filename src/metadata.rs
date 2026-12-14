@@ -24,6 +24,7 @@ pub mod realloc_bindings;
 pub mod runtime_bindings;
 pub mod tail_recursion;
 pub mod trace_dump;
+pub mod vm_resources;
 
 /// Metadata container.
 #[cfg_attr(not(feature = "with-debug-utils"), derive(Default))]
