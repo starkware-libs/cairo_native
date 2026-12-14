@@ -105,8 +105,15 @@ pub fn build_divmod_u256<'ctx, 'this>(
     };
     let divisor = entry.append_op_result(arith::ori(divisor.0, divisor.1, location))?;
 
-    let result_div = entry.append_op_result(arith::divui(dividend, divisor, location))?;
-    let result_rem = entry.append_op_result(arith::remui(dividend, divisor, location))?;
+    let (result_div, result_rem) = helper.wide_div_rem(
+        context,
+        metadata,
+        entry,
+        location,
+        [dividend, divisor],
+        i512_ty,
+        512,
+    )?;
 
     let result_div = (
         entry.trunci(result_div, i128_ty, location)?,

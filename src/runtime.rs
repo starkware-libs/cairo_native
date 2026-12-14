@@ -14,13 +14,15 @@ use lambdaworks_math::field::fields::mersenne31::extensions::Degree4ExtensionFie
 use lazy_static::lazy_static;
 use num_bigint::BigUint;
 use num_traits::{ToPrimitive, Zero};
-use starknet_curve::curve_params::BETA;
+use starknet_curve::curve_params::{
+    BETA, PEDERSEN_P0, PEDERSEN_P1, PEDERSEN_P2, PEDERSEN_P3, SHIFT_POINT,
+};
 use starknet_types_core::{
     curve::{AffinePoint, ProjectivePoint},
     felt::{Felt, NonZeroFelt},
-    hash::StarkHash,
     qm31::QM31,
 };
+use std::vec::IntoIter;
 use std::{
     alloc::Layout,
     cell::{Cell, RefCell},
@@ -32,7 +34,6 @@ use std::{
     os::fd::FromRawFd,
     ptr::{self, null_mut},
 };
-use std::{ops::Mul, vec::IntoIter};
 
 // Thread-local handle to the per-execution arena (boxes, nullables, arrays).
 thread_local! {
@@ -78,6 +79,42 @@ pub extern "C" fn cairo_native__u256_square_root(lo: u128, hi: u128) -> u128 {
         .sqrt()
         .to_u128()
         .expect("the square root of a u256 always fits in a u128")
+}
+
+/// Compute the quotient and the remainder of two unsigned integers of `len` bytes.
+///
+/// ## Arguments
+///
+/// The four pointers reference little-endian buffers of `len` bytes. The buffers of the results
+/// can be the buffers of the operands.
+///
+/// ## Why this function exists
+///
+/// LLVM has no division for integers wider than 128 bits. LLVM expands the division into a loop
+/// that computes one bit per iteration, and expands the remainder into a second loop.
+///
+/// ## Safety
+///
+/// The pointers must be valid for `len` bytes. The divisor must not be zero.
+pub unsafe extern "C" fn cairo_native__uint_div_rem(
+    quotient: *mut u8,
+    remainder: *mut u8,
+    dividend: *const u8,
+    divisor: *const u8,
+    len: u64,
+) {
+    let len = len as usize;
+    let lhs = BigUint::from_bytes_le(std::slice::from_raw_parts(dividend, len));
+    let rhs = BigUint::from_bytes_le(std::slice::from_raw_parts(divisor, len));
+
+    let (q, r) = num_integer::Integer::div_rem(&lhs, &rhs);
+
+    for (dst, value) in [(quotient, q), (remainder, r)] {
+        let bytes = value.to_bytes_le();
+        let dst = std::slice::from_raw_parts_mut(dst, len);
+        dst[..bytes.len()].copy_from_slice(&bytes);
+        dst[bytes.len()..].fill(0);
+    }
 }
 
 /// Compute `(lhs * rhs) mod STARK_PRIME`. Each input buffer is the 32-byte
@@ -206,6 +243,109 @@ pub unsafe extern "C" fn cairo_native__libfunc__debug__print(
     0
 }
 
+/// The number of points in one window of [`PedersenTables`]: one for each non-zero byte value.
+const PEDERSEN_WINDOW_SIZE: usize = u8::MAX as usize;
+/// The number of bytes of a felt252 that the first base point of an operand covers.
+const PEDERSEN_LOW_BYTES: usize = 31;
+
+/// The constant tables of [`pedersen_hash`].
+///
+/// The Pedersen hash is `SHIFT_POINT + a_low * P0 + a_high * P1 + b_low * P2 + b_high * P3`,
+/// where `low` is the 248 least significant bits of an operand and `high` is the other bits.
+struct PedersenTables {
+    /// One table for each operand. `operands[n][PEDERSEN_WINDOW_SIZE * k + d - 1]` is the point
+    /// that byte `k` of operand `n` adds to the hash when the byte has the value `d`.
+    operands: [Vec<AffinePoint>; 2],
+}
+
+impl PedersenTables {
+    fn new() -> Self {
+        let operand = |low_base: &AffinePoint, high_base: &AffinePoint| {
+            let mut table = Vec::with_capacity(PEDERSEN_WINDOW_SIZE * 32);
+            Self::push_windows(&mut table, low_base, PEDERSEN_LOW_BYTES);
+            Self::push_windows(&mut table, high_base, 1);
+            Self::to_affine(&table)
+        };
+
+        Self {
+            operands: [
+                operand(&PEDERSEN_P0, &PEDERSEN_P1),
+                operand(&PEDERSEN_P2, &PEDERSEN_P3),
+            ],
+        }
+    }
+
+    /// Append `window_count` windows of multiples of `base` to `table`.
+    ///
+    /// Window `k` holds `d * 256^k * base` for each `d` from 1 to 255.
+    fn push_windows(table: &mut Vec<ProjectivePoint>, base: &AffinePoint, window_count: usize) {
+        let mut window_base = ProjectivePoint::from_affine_unchecked(base.x(), base.y());
+        for _ in 0..window_count {
+            let mut multiple = window_base.clone();
+            for _ in 0..PEDERSEN_WINDOW_SIZE {
+                table.push(multiple.clone());
+                multiple += &window_base;
+            }
+            // After 255 additions, `multiple == 256 * window_base`.
+            window_base = multiple;
+        }
+    }
+
+    /// Convert the points to affine coordinates with one field inversion.
+    ///
+    /// One inversion for each point makes the construction of the tables 10 times slower. No
+    /// point is the identity point, because each point is a small multiple of a base point.
+    fn to_affine(points: &[ProjectivePoint]) -> Vec<AffinePoint> {
+        // `prefixes[i]` is the product of the `z` coordinates of the points before point `i`.
+        let mut prefixes = Vec::with_capacity(points.len());
+        let mut product = Felt::ONE;
+        for point in points {
+            prefixes.push(product);
+            product *= point.z();
+        }
+
+        // `inverse` is the inverse of the product of the `z` coordinates of points `0..=i`.
+        let mut inverse = product
+            .inverse()
+            .expect("the z coordinate of a point that is not the identity is not zero");
+        let mut affine_points = vec![AffinePoint::identity(); points.len()];
+        for (i, point) in points.iter().enumerate().rev() {
+            let z_inverse = inverse * prefixes[i];
+            inverse *= point.z();
+            affine_points[i] =
+                AffinePoint::new_unchecked(point.x() * z_inverse, point.y() * z_inverse);
+        }
+        affine_points
+    }
+}
+
+lazy_static! {
+    static ref PEDERSEN_TABLES: PedersenTables = PedersenTables::new();
+}
+
+/// Compute the Pedersen hash of two felts.
+///
+/// ## Algorithm
+///
+/// The function adds one constant point for each non-zero byte of the operands. The reference
+/// implementation adds one point for each 4 bits, which is twice the number of additions.
+pub fn pedersen_hash(lhs: &Felt, rhs: &Felt) -> Felt {
+    let tables = &*PEDERSEN_TABLES;
+
+    let mut sum = ProjectivePoint::from_affine_unchecked(SHIFT_POINT.x(), SHIFT_POINT.y());
+    for (operand, table) in [lhs, rhs].into_iter().zip(&tables.operands) {
+        for (k, byte) in operand.to_bytes_le().into_iter().enumerate() {
+            if byte != 0 {
+                sum += &table[PEDERSEN_WINDOW_SIZE * k + byte as usize - 1];
+            }
+        }
+    }
+
+    // The sum is the identity point only if a relation between the base points is known. The
+    // reference implementation returns 0 in that case.
+    sum.to_affine().map_or(Felt::ZERO, |point| point.x())
+}
+
 /// Compute `pedersen(lhs, rhs)` and store it into `dst`.
 ///
 /// All its operands need the values in big endian.
@@ -235,8 +375,7 @@ pub unsafe extern "C" fn cairo_native__libfunc__pedersen(
     let rhs = Felt::from_bytes_le(&rhs);
 
     // Compute pedersen hash and copy the result into `dst`.
-    let res = starknet_types_core::hash::Pedersen::hash(&lhs, &rhs);
-    *dst = res.to_bytes_le();
+    *dst = pedersen_hash(&lhs, &rhs).to_bytes_le();
 }
 
 /// Compute `hades_permutation(op0, op1, op2)` and replace the operands with the results.
@@ -536,6 +675,124 @@ pub unsafe extern "C" fn cairo_native__dict_squash(
     *range_check_ptr += dict.count.saturating_sub(dict.mappings.len() as u64);
 }
 
+/// The number of factors of 2 in `STARK_PRIME - 1`.
+const SQRT_TWO_ADICITY: usize = 192;
+/// The odd factor of `STARK_PRIME - 1`: `STARK_PRIME - 1 == SQRT_ODD_FACTOR << SQRT_TWO_ADICITY`.
+const SQRT_ODD_FACTOR: u128 = (1 << 59) + 17;
+/// The number of bits in one digit of the discrete logarithm.
+const SQRT_WINDOW_BITS: usize = 8;
+/// The number of values of one digit.
+const SQRT_WINDOW_SIZE: usize = 1 << SQRT_WINDOW_BITS;
+/// The number of digits of the discrete logarithm.
+const SQRT_DIGIT_COUNT: usize = SQRT_TWO_ADICITY / SQRT_WINDOW_BITS;
+
+/// The constant tables of [`felt252_sqrt`].
+///
+/// `g` is a generator of the subgroup of order `2^SQRT_TWO_ADICITY`.
+struct Felt252SqrtTables {
+    /// `neg_powers[k][d] == g^(-d * 2^(SQRT_WINDOW_BITS * k))`.
+    neg_powers: Vec<[Felt; SQRT_WINDOW_SIZE]>,
+    /// Maps `g^(d * 2^(SQRT_TWO_ADICITY - SQRT_WINDOW_BITS))` to `d`.
+    digit_by_power: HashMap<Felt, u8>,
+}
+
+impl Felt252SqrtTables {
+    fn new() -> Self {
+        // 3 is not a square in the STARK field. Thus `3^SQRT_ODD_FACTOR` generates the subgroup.
+        let generator = Felt::THREE.pow(SQRT_ODD_FACTOR);
+        let mut base = generator
+            .inverse()
+            .expect("the generator of the subgroup is not zero");
+
+        let mut neg_powers = Vec::with_capacity(SQRT_DIGIT_COUNT);
+        for _ in 0..SQRT_DIGIT_COUNT {
+            let mut row = [Felt::ONE; SQRT_WINDOW_SIZE];
+            for d in 1..SQRT_WINDOW_SIZE {
+                row[d] = row[d - 1] * base;
+            }
+            neg_powers.push(row);
+            // `row[SQRT_WINDOW_SIZE - 1] * base == base^SQRT_WINDOW_SIZE`.
+            base *= row[SQRT_WINDOW_SIZE - 1];
+        }
+
+        // The inverse of the last row gives the elements of order `SQRT_WINDOW_SIZE`:
+        // `g^(d * 2^184) == g^(-(256 - d) * 2^184)`.
+        let last_row = &neg_powers[SQRT_DIGIT_COUNT - 1];
+        let digit_by_power = (0..SQRT_WINDOW_SIZE)
+            .map(|d| (last_row[(SQRT_WINDOW_SIZE - d) % SQRT_WINDOW_SIZE], d as u8))
+            .collect();
+
+        Self {
+            neg_powers,
+            digit_by_power,
+        }
+    }
+}
+
+lazy_static! {
+    static ref FELT252_SQRT_TABLES: Felt252SqrtTables = Felt252SqrtTables::new();
+}
+
+/// Compute a square root of `value` in the STARK field.
+///
+/// Returns `None` if `value` is not a square. The sign of the result is not specified.
+///
+/// ## Algorithm
+///
+/// `STARK_PRIME - 1` has 192 factors of 2. The Tonelli-Shanks algorithm then needs thousands of
+/// multiplications. This function computes the discrete logarithm of `value^SQRT_ODD_FACTOR` in
+/// the subgroup of order `2^192` one byte at a time, with constant tables. The cost is
+/// approximately 600 multiplications.
+pub fn felt252_sqrt(value: &Felt) -> Option<Felt> {
+    if *value == Felt::ZERO {
+        return Some(Felt::ZERO);
+    }
+    let tables = &*FELT252_SQRT_TABLES;
+
+    // `candidate^2 == value * tail`, and `tail` is in the subgroup of order `2^192`.
+    let half_power = value.pow((SQRT_ODD_FACTOR - 1) / 2);
+    let candidate = value * half_power;
+    let tail = candidate * half_power;
+
+    // `tail_powers[k] == tail^(2^(SQRT_WINDOW_BITS * k))`.
+    let mut tail_powers = [tail; SQRT_DIGIT_COUNT];
+    for k in 1..SQRT_DIGIT_COUNT {
+        let mut power = tail_powers[k - 1];
+        for _ in 0..SQRT_WINDOW_BITS {
+            power = power * power;
+        }
+        tail_powers[k] = power;
+    }
+
+    // Find the digits of `log`, where `tail == g^log`. The least significant digit comes first.
+    // To find digit `i`, remove the known digits from `tail` and raise the result to a power
+    // that leaves an element of order `SQRT_WINDOW_SIZE`.
+    let mut digits = [0u8; SQRT_DIGIT_COUNT];
+    for i in 0..SQRT_DIGIT_COUNT {
+        let shift = SQRT_DIGIT_COUNT - 1 - i;
+        let mut power = tail_powers[shift];
+        for j in 0..i {
+            power *= tables.neg_powers[shift + j][digits[j] as usize];
+        }
+        digits[i] = *tables.digit_by_power.get(&power)?;
+    }
+
+    // `value` is a square only if `log` is even.
+    if digits[0] & 1 == 1 {
+        return None;
+    }
+
+    // Multiply `candidate` by `g^(-log / 2)`.
+    let mut root = candidate;
+    for j in 0..SQRT_DIGIT_COUNT {
+        let carry = digits
+            .get(j + 1)
+            .map_or(0, |next| (next & 1) << (SQRT_WINDOW_BITS - 1));
+        root *= tables.neg_powers[j][((digits[j] >> 1) | carry) as usize];
+    }
+    Some(root)
+}
+
 /// Compute `ec_point_from_x_nz(x)` and store it.
 ///
 /// # Panics
@@ -558,9 +815,10 @@ pub unsafe extern "C" fn cairo_native__libfunc__ec__ec_point_from_x_nz(
     let alpha_x_plus_beta = x + BETA;
     let rhs = x3 + alpha_x_plus_beta;
     // https://github.com/starkware-libs/cairo/blob/9b603b88c2e5a98eec1bb8f323260b7765e94911/crates/cairo-lang-runner/src/casm_run/mod.rs#L1825
-    let y = rhs
-        .sqrt()
-        .unwrap_or_else(|| (Felt::THREE * rhs).sqrt().unwrap());
+    // If `rhs` is not a square, no point has this `x` coordinate.
+    let Some(y) = felt252_sqrt(&rhs) else {
+        return false;
+    };
     let y = y.min(-y);
 
     match AffinePoint::new(x, y) {
@@ -644,6 +902,46 @@ pub unsafe extern "C" fn cairo_native__libfunc__ec__ec_state_add(
     ec_write_state(state_ptr, &state);
 }
 
+/// The number of scalar bits that [`ec_scalar_mul`] handles in one step.
+const EC_SCALAR_MUL_WINDOW_BITS: usize = 4;
+
+/// Multiply a point of the STARK curve by a scalar.
+///
+/// ## Algorithm
+///
+/// The function handles 4 bits of the scalar in one step, with a table of the first 15
+/// multiples of the point. The function does the same number of doublings as the binary method,
+/// but approximately half of the additions.
+fn ec_scalar_mul(point: &ProjectivePoint, scalar: &Felt) -> ProjectivePoint {
+    // `multiples[i] == i * point`.
+    let mut multiples = vec![ProjectivePoint::identity(), point.clone()];
+    for i in 2..(1 << EC_SCALAR_MUL_WINDOW_BITS) {
+        multiples.push(if i % 2 == 0 {
+            multiples[i / 2].double()
+        } else {
+            &multiples[i - 1] + point
+        });
+    }
+
+    let mut result = ProjectivePoint::identity();
+    // Do not double the identity point. The leading digits of a small scalar are 0.
+    let mut is_identity = true;
+    for byte in scalar.to_bytes_be() {
+        for digit in [byte >> EC_SCALAR_MUL_WINDOW_BITS, byte & 0x0F] {
+            if !is_identity {
+                for _ in 0..EC_SCALAR_MUL_WINDOW_BITS {
+                    result = result.double();
+                }
+            }
+            if digit != 0 {
+                result += &multiples[digit as usize];
+                is_identity = false;
+            }
+        }
+    }
+    result
+}
+
 /// Compute `ec_state_add_mul(state, scalar, point)` and store the state back.
 ///
 /// # Panics
@@ -665,7 +963,7 @@ pub unsafe extern "C" fn cairo_native__libfunc__ec__ec_state_add_mul(
         felt_from_slot(&point_ptr[1]),
     );
 
-    state += &point.mul(felt_from_slot(scalar_ptr));
+    state += &ec_scalar_mul(&point, &felt_from_slot(scalar_ptr));
     ec_write_state(state_ptr, &state);
 }
 
@@ -1021,6 +1319,92 @@ pub fn as_cairo_short_string_ex(value: &Felt, length: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use starknet_types_core::hash::StarkHash;
+    proptest::proptest! {
+        /// The table-based hash must agree with the reference hash.
+        #[test]
+        fn pedersen_hash_matches_reference(
+            lhs in proptest::prelude::any::<[u8; 32]>(),
+            rhs in proptest::prelude::any::<[u8; 32]>(),
+            small in proptest::prelude::any::<bool>(),
+        ) {
+            let lhs = Felt::from_bytes_le(&lhs);
+            let rhs = if small { Felt::from(rhs[0] as u64) } else { Felt::from_bytes_le(&rhs) };
+
+            let expected = starknet_types_core::hash::Pedersen::hash(&lhs, &rhs);
+            let actual = pedersen_hash(&lhs, &rhs);
+            println!("lhs = {lhs:#x}, rhs = {rhs:#x}, expected = {expected:#x}, actual = {actual:#x}");
+            proptest::prop_assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn pedersen_hash_edge_cases() {
+        for (lhs, rhs) in [
+            (Felt::ZERO, Felt::ZERO),
+            (Felt::ONE, Felt::ZERO),
+            (Felt::ZERO, Felt::ONE),
+            (Felt::MAX, Felt::MAX),
+        ] {
+            let expected = starknet_types_core::hash::Pedersen::hash(&lhs, &rhs);
+            let actual = pedersen_hash(&lhs, &rhs);
+            println!(
+                "lhs = {lhs:#x}, rhs = {rhs:#x}, expected = {expected:#x}, actual = {actual:#x}"
+            );
+            assert_eq!(actual, expected);
+        }
+    }
+
+    proptest::proptest! {
+        /// The windowed multiplication must give the same point as the reference multiplication.
+        #[test]
+        fn ec_scalar_mul_matches_reference(
+            scalar_bytes in proptest::prelude::any::<[u8; 32]>(),
+            point_scalar in 1u64..,
+            small in proptest::prelude::any::<bool>(),
+        ) {
+            let generator = AffinePoint::generator();
+            let generator = ProjectivePoint::from_affine_unchecked(generator.x(), generator.y());
+            let point = &generator * Felt::from(point_scalar);
+            let scalar = if small {
+                Felt::from(scalar_bytes[0] as u64)
+            } else {
+                Felt::from_bytes_le(&scalar_bytes)
+            };
+
+            let expected = (&point * scalar).to_affine().ok();
+            let actual = ec_scalar_mul(&point, &scalar).to_affine().ok();
+            println!("scalar = {scalar:#x}, expected = {expected:?}, actual = {actual:?}");
+            proptest::prop_assert_eq!(actual, expected);
+        }
+    }
+
+    proptest::proptest! {
+        /// The fast square root must agree with the reference square root, up to the sign.
+        #[test]
+        fn felt252_sqrt_matches_reference(bytes in proptest::prelude::any::<[u8; 32]>(), square in proptest::prelude::any::<bool>()) {
+            let value = Felt::from_bytes_le(&bytes);
+            let value = if square { value * value } else { value };
+
+            let expected = value.sqrt().map(|y| y.min(-y));
+            let actual = felt252_sqrt(&value).map(|y| y.min(-y));
+            println!("value = {value:#x}, expected = {expected:?}, actual = {actual:?}");
+            proptest::prop_assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn felt252_sqrt_edge_cases() {
+        assert_eq!(felt252_sqrt(&Felt::ZERO), Some(Felt::ZERO));
+        assert_eq!(felt252_sqrt(&Felt::THREE), None);
+        for value in [Felt::ONE, Felt::from(4), Felt::MAX, Felt::MAX * Felt::MAX] {
+            let expected = value.sqrt().map(|y| y.min(-y));
+            let actual = felt252_sqrt(&value).map(|y| y.min(-y));
+            println!("value = {value:#x}, expected = {expected:?}, actual = {actual:?}");
+            assert_eq!(actual, expected);
+        }
+    }
+
     use super::*;
     use std::{
         env, fs,

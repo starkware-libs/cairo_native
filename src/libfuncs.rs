@@ -299,6 +299,8 @@ where
 {
     pub module: &'this Module<'ctx>,
     pub init_block: &'this BlockRef<'ctx, 'this>,
+    /// The pointer to the builtin costs table, if the current function already fetched it.
+    pub builtin_costs_ptr: &'this Cell<Option<Value<'ctx, 'this>>>,
 
     pub region: &'this Region<'ctx>,
     pub blocks_arena: &'this Bump,
@@ -336,6 +338,79 @@ where
                     .collect()
             })
             .collect()
+    }
+
+    /// Return the pointer to the builtin costs table.
+    ///
+    /// ## Caching
+    ///
+    /// The first request emits the runtime call in the init block. The init block dominates the
+    /// whole function, so the next requests reuse the same value. The runtime call returns the
+    /// address of a thread local, which is constant for the duration of the function. LLVM
+    /// cannot merge the calls by itself, because the call is indirect.
+    pub fn builtin_costs_ptr(
+        &self,
+        context: &'ctx Context,
+        metadata: &mut MetadataStorage,
+        location: Location<'ctx>,
+    ) -> Result<Value<'ctx, 'this>> {
+        if let Some(value) = self.builtin_costs_ptr.get() {
+            return Ok(value);
+        }
+
+        let value = metadata
+            .get_mut::<crate::metadata::runtime_bindings::RuntimeBindingsMeta>()
+            .ok_or(crate::error::Error::MissingMetadata)?
+            .get_costs_builtin(context, self.module, self.init_block, location)?
+            .result(0)?
+            .into();
+        self.builtin_costs_ptr.set(Some(value));
+
+        Ok(value)
+    }
+
+    /// Divide two unsigned integers that are wider than 128 bits.
+    ///
+    /// Returns the quotient and the remainder. Both operands must have the type `ty`, which is an
+    /// integer of `bits` bits. The division runs in the runtime, because LLVM expands a wide
+    /// division into one loop iteration per bit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wide_div_rem(
+        &self,
+        context: &'ctx Context,
+        metadata: &mut MetadataStorage,
+        block: &'this Block<'ctx>,
+        location: Location<'ctx>,
+        [lhs, rhs]: [Value<'ctx, 'this>; 2],
+        ty: melior::ir::Type<'ctx>,
+        bits: u32,
+    ) -> Result<(Value<'ctx, 'this>, Value<'ctx, 'this>)> {
+        let layout = crate::utils::get_integer_layout(bits);
+        let init_block = self.init_block();
+        let quotient_ptr = init_block.alloca1(context, location, ty, layout.align())?;
+        let remainder_ptr = init_block.alloca1(context, location, ty, layout.align())?;
+        let lhs_ptr = init_block.alloca1(context, location, ty, layout.align())?;
+        let rhs_ptr = init_block.alloca1(context, location, ty, layout.align())?;
+
+        block.store(context, location, lhs_ptr, lhs)?;
+        block.store(context, location, rhs_ptr, rhs)?;
+
+        let len = block.const_int(context, location, bits / 8, 64)?;
+        metadata
+            .get_or_insert_with(crate::metadata::runtime_bindings::RuntimeBindingsMeta::default)
+            .uint_div_rem(
+                context,
+                self.module,
+                block,
+                [quotient_ptr, remainder_ptr, lhs_ptr, rhs_ptr],
+                len,
+                location,
+            )?;
+
+        Ok((
+            block.load(context, location, quotient_ptr, ty)?,
+            block.load(context, location, remainder_ptr, ty)?,
+        ))
     }
 
     /// Return the initialization block.

@@ -44,7 +44,7 @@ use crate::{
         SEGMENT_ARENA_BUILTIN_SIZE,
     },
     executor::{invoke_trampoline, InvocationGuard},
-    metadata::runtime_bindings::setup_runtime,
+    metadata::{runtime_bindings::setup_runtime, ExportedFunctions},
     module::NativeModule,
     native_assert, native_panic,
     runtime::BLAKE_CALL_COUNT,
@@ -195,6 +195,39 @@ impl AotContractExecutor {
         stats: Option<&mut Statistics>,
     ) -> Result<Option<Self>> {
         let output_path = output_path.into();
+        match Self::compile_into(
+            program,
+            entry_points,
+            sierra_version,
+            &output_path,
+            opt_level,
+            stats,
+        )? {
+            Some(()) => Self::from_path(output_path),
+            None => Ok(None),
+        }
+    }
+
+    /// Compile a program into a shared library, without loading it.
+    ///
+    /// ## Use
+    ///
+    /// Use this function when another process loads the library. Loading a library only to drop
+    /// it has a cost that does not depend on the program size.
+    ///
+    /// ## Locking
+    ///
+    /// The lockfile rules of [`new_into`](Self::new_into) apply. The function returns `Ok(None)`
+    /// if `output_path` is already locked.
+    pub fn compile_into(
+        program: &Program,
+        entry_points: &ContractEntryPoints,
+        sierra_version: VersionId,
+        output_path: impl Into<PathBuf>,
+        opt_level: OptLevel,
+        stats: Option<&mut Statistics>,
+    ) -> Result<Option<()>> {
+        let output_path = output_path.into();
         let lock_file = match LockFile::new(&output_path)? {
             Some(x) => x,
             None => return Ok(None),
@@ -220,7 +253,7 @@ impl AotContractExecutor {
         // Compile the Sierra program.
         let NativeModule {
             module, registry, ..
-        } = context.compile(
+        } = context.compile_with_exports(
             program,
             true,
             Some(MetadataComputationConfig {
@@ -242,6 +275,16 @@ impl AotContractExecutor {
                 compute_runtime_costs: false,
             }),
             clone_option_mut!(stats),
+            // The executor calls only the contract entry points.
+            Some(ExportedFunctions(
+                chain!(
+                    entry_points.constructor.iter(),
+                    entry_points.external.iter(),
+                    entry_points.l1_handler.iter(),
+                )
+                .map(|x| x.function_idx as u64)
+                .collect(),
+            )),
         )?;
 
         if let Some(&mut ref mut stats) = stats {
@@ -375,7 +418,7 @@ impl AotContractExecutor {
         // when loading contracts.
         lock_file.rename(&output_path)?;
 
-        Self::from_path(output_path)
+        Ok(Some(()))
     }
 
     /// Load a program from a shared library.

@@ -163,7 +163,8 @@ impl<'a> IntegerOperand<'a> {
 /// Zero- or sign-extend `value` into `compute_ty`.
 ///
 /// Callers only invoke this when `compute_ty` is at least as wide as the operand's stored
-/// representation; when widths match, the extend is a no-op. Bounded-int operands use
+/// representation. When the widths match, the function returns `value` unchanged, because MLIR
+/// rejects an extension to the same width. Bounded-int operands use
 /// zero extension (stored offset is non-negative); plain signed integers (`lower < 0`) use
 /// sign extension.
 fn widen_operand_to_compute<'ctx, 'this>(
@@ -174,13 +175,13 @@ fn widen_operand_to_compute<'ctx, 'this>(
     operand: &IntegerOperand<'_>,
     compute_ty: Type<'ctx>,
 ) -> Result<Value<'ctx, 'this>> {
-    Ok(
-        if operand.range.lower.sign() != Sign::Minus || operand.ty.is_bounded_int(registry)? {
-            block.extui(value, compute_ty, location)?
-        } else {
-            block.extsi(value, compute_ty, location)?
-        },
-    )
+    Ok(if value.r#type() == compute_ty {
+        value
+    } else if operand.range.lower.sign() != Sign::Minus || operand.ty.is_bounded_int(registry)? {
+        block.extui(value, compute_ty, location)?
+    } else {
+        block.extsi(value, compute_ty, location)?
+    })
 }
 
 /// Generate MLIR operations for the `bounded_int_add` libfunc.

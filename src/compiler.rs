@@ -52,7 +52,7 @@ use crate::{
     metadata::{
         gas::{GasCost, GasMetadata},
         tail_recursion::TailRecursionMeta,
-        MetadataStorage,
+        ExportedFunctions, MetadataStorage,
     },
     native_assert, native_panic,
     statistics::Statistics,
@@ -395,6 +395,8 @@ fn compile_func(
         .collect::<Vec<_>>();
     let pre_entry_block =
         region.insert_block_before(entry_block, Block::new(&pre_entry_block_args));
+    // One cell per function. Refer to `LibfuncHelper::builtin_costs_ptr`.
+    let builtin_costs_ptr = Cell::new(None);
 
     let initial_state = {
         let mut values = OrderedHashMap::default();
@@ -603,6 +605,7 @@ fn compile_func(
                     let mut helper = LibfuncHelper {
                         module,
                         init_block: &pre_entry_block,
+                        builtin_costs_ptr: &builtin_costs_ptr,
                         region: &region,
                         blocks_arena: &blocks_arena,
                         last_block: Cell::new(block),
@@ -1014,20 +1017,26 @@ fn compile_func(
         ),
     ));
 
-    generate_entry_point_wrapper(
-        context,
-        module,
-        function_name.as_ref(),
-        &inner_function_name,
-        &pre_entry_block_args,
-        &return_types,
-        Location::new(
+    // A function without a wrapper is not callable from outside the module.
+    let is_exported = metadata
+        .get::<ExportedFunctions>()
+        .is_none_or(|exported| exported.0.contains(&function.id.id));
+    if is_exported {
+        generate_entry_point_wrapper(
             context,
-            "program.sierra",
-            sierra_stmt_start_offset + function.entry_point.0,
-            0,
-        ),
-    )?;
+            module,
+            function_name.as_ref(),
+            &inner_function_name,
+            &pre_entry_block_args,
+            &return_types,
+            Location::new(
+                context,
+                "program.sierra",
+                sierra_stmt_start_offset + function.entry_point.0,
+                0,
+            ),
+        )?;
+    }
 
     tracing::debug!("Done generating function {}.", function.id);
     Ok(())

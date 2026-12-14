@@ -36,7 +36,8 @@ fn main() -> anyhow::Result<()> {
     let mut stats_with_path = args.stats.map(|path| (Statistics::default(), path));
     let stats = stats_with_path.as_mut().map(|v| &mut v.0);
 
-    AotContractExecutor::new_into(
+    // The caller loads the library. Loading it here has no use.
+    AotContractExecutor::compile_into(
         &sierra_program,
         &contract_class.entry_points_by_type,
         sierra_version,

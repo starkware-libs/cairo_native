@@ -1094,6 +1094,7 @@ mod test {
         let helper = LibfuncHelper {
             module: &module,
             init_block: &block,
+            builtin_costs_ptr: &Cell::new(None),
             region: &region,
             blocks_arena: &blocks_arena,
             last_block: Cell::new(&block),

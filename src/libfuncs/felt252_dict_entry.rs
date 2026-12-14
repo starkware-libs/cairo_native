@@ -115,6 +115,8 @@ pub fn build_get<'ctx, 'this>(
             let helper = LibfuncHelper {
                 module: helper.module,
                 init_block: helper.init_block,
+                // The nested helper builds a separate region. Do not share the cache.
+                builtin_costs_ptr: &Cell::new(None),
                 region: &region,
                 blocks_arena: helper.blocks_arena,
                 last_block: Cell::new(&block),
