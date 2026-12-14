@@ -2,6 +2,7 @@ use crate::common::{compare_inputless_program, run_native_starknet_contract, run
 use cairo_native::{starknet::DummySyscallHandler, utils::testing::load_contract};
 use itertools::Itertools;
 use pretty_assertions_sorted::assert_eq_sorted;
+use starknet_types_core::felt::Felt;
 use test_case::test_case;
 
 // Test cases for programs without input, it checks the outputs are correct automatically.
@@ -245,4 +246,105 @@ fn test_blake_builtin_counter() {
         native_result.builtin_stats.blake, 7,
         "blake counter should be exactly 7 (6 compress + 1 finalize)"
     );
+}
+
+/// Contracts that run with a VM resource table return the same values and report a cost.
+///
+/// The comparison of the counts with the Cairo VM needs the Starknet entry point runner, so it
+/// runs in the blockifier.
+#[test_case("contracts/cairo_vm/divmod.contract.json", &[100, 10])]
+#[test_case("contracts/cairo_vm/factorial.contract.json", &[10])]
+#[test_case("contracts/cairo_vm/fib.contract.json", &[10, 10, 10])]
+#[test_case("contracts/cairo_vm/less_than.contract.json", &[10])]
+#[test_case("contracts/cairo_vm/linear_split.contract.json", &[10])]
+#[test_case("contracts/cairo_vm/uint512_div_mod.contract.json", &[])]
+#[test_case("contracts/cairo_vm/widemul128.contract.json", &[100, 100])]
+fn test_contract_vm_resources(name: &str, args: &[u128]) {
+    use cairo_native::{
+        executor::AotContractExecutor, metadata::vm_resources::VmResourceTable, OptLevel,
+    };
+
+    let args = args.iter().map(|&arg| Felt::from(arg)).collect_vec();
+    let contract = load_contract(name);
+    let selector = Felt::from(&contract.entry_points_by_type.external[0].selector);
+    let extracted = contract.extract_sierra_program(false).unwrap();
+
+    let run = |table: Option<VmResourceTable>| {
+        let directory = tempfile::tempdir().unwrap();
+        AotContractExecutor::compile_into_with_vm_resources(
+            &extracted.program,
+            &contract.entry_points_by_type,
+            extracted.sierra_version,
+            directory.path().join("contract"),
+            OptLevel::Default,
+            None,
+            table,
+        )
+        .unwrap()
+        .unwrap();
+        let executor = AotContractExecutor::from_path(directory.path().join("contract"))
+            .unwrap()
+            .unwrap();
+        let result = executor
+            .run(selector, &args, u64::MAX, None, DummySyscallHandler)
+            .unwrap();
+        (executor.has_vm_resources(), result)
+    };
+
+    let (plain_has_counters, plain) = run(None);
+    assert!(!plain_has_counters);
+    assert_eq!((plain.vm_steps, plain.vm_memory_holes), (0, 0));
+
+    let table = match VmResourceTable::from_contract_class(&contract) {
+        Ok(table) => table,
+        Err(error) => panic!("{name}: no VM resource table: {error}"),
+    };
+    let (has_counters, counted) = run(Some(table));
+    println!(
+        "{name}: steps {} holes {}",
+        counted.vm_steps, counted.vm_memory_holes
+    );
+    assert!(has_counters);
+    assert!(counted.vm_steps > 0, "{name}: no VM step was counted");
+    assert_eq!(plain.return_values, counted.return_values);
+    assert_eq!(plain.failure_flag, counted.failure_flag);
+    assert_eq!(plain.remaining_gas, counted.remaining_gas);
+}
+
+/// A contract whose VM cost has no rule is rejected, and never compiled with wrong counters.
+#[test]
+fn test_contract_without_vm_resources() {
+    use cairo_native::{
+        error::Error,
+        executor::AotContractExecutor,
+        metadata::vm_resources::{VmResourceTable, VmResourcesError},
+        OptLevel,
+    };
+
+    // The Blake opcodes have no cost rule in the table.
+    let contract = load_contract("contracts/cairo_vm/heavy_blake2s.contract.json");
+    let error = VmResourceTable::from_contract_class(&contract).unwrap_err();
+    println!("heavy_blake2s: {error}");
+    assert!(matches!(error, VmResourcesError::UnsupportedInstruction(_)));
+
+    // The cost of `u256_sqrt` depends on its operand and the libfunc selects no cost.
+    let contract = load_contract("contracts/cairo_vm/u256_sqrt.contract.json");
+    let table = VmResourceTable::from_contract_class(&contract).unwrap();
+    let extracted = contract.extract_sierra_program(false).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let error = AotContractExecutor::compile_into_with_vm_resources(
+        &extracted.program,
+        &contract.entry_points_by_type,
+        extracted.sierra_version,
+        directory.path().join("contract"),
+        OptLevel::Default,
+        None,
+        Some(table),
+    )
+    .unwrap_err();
+    println!("u256_sqrt: {error}");
+    assert!(matches!(
+        error,
+        Error::VmResources(VmResourcesError::VariableCost(_))
+    ));
 }

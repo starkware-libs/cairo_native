@@ -3,7 +3,8 @@ use crate::{
     error::{panic::ToNativeAssertError, Error},
     ffi::{get_data_layout_rep, get_target_triple},
     metadata::{
-        gas::GasMetadata, runtime_bindings::RuntimeBindingsMeta, ExportedFunctions, MetadataStorage,
+        gas::GasMetadata, runtime_bindings::RuntimeBindingsMeta, vm_resources::VmResourceTable,
+        ExportedFunctions, MetadataStorage,
     },
     module::NativeModule,
     native_assert,
@@ -77,6 +78,7 @@ impl NativeContext {
             gas_metadata_config,
             stats,
             None,
+            None,
         )
     }
 
@@ -95,6 +97,7 @@ impl NativeContext {
         gas_metadata_config: Option<MetadataComputationConfig>,
         stats: Option<&mut Statistics>,
         exported_functions: Option<ExportedFunctions>,
+        vm_resources: Option<VmResourceTable>,
     ) -> Result<NativeModule<'_>, Error> {
         crate::ffi::initialize_llvm_targets();
         let target_triple = get_target_triple();
@@ -185,6 +188,10 @@ impl NativeContext {
         metadata.insert(gas_metadata);
         if let Some(exported_functions) = exported_functions {
             metadata.insert(exported_functions);
+        }
+        // With a table, the compiled code counts the VM steps and the VM memory holes.
+        if let Some(vm_resources) = vm_resources {
+            metadata.insert(vm_resources);
         }
 
         #[cfg(feature = "with-libfunc-profiling")]

@@ -1113,6 +1113,25 @@ thread_local! {
     /// an implicit counter argument. This global counter is incremented by the
     /// Blake libfuncs (blake2s_compress, blake2s_finalize) on each invocation.
     pub(crate) static BLAKE_CALL_COUNT: Cell<u64> = const { Cell::new(0) };
+
+    /// VM steps and VM memory holes of the contract call that runs on this thread.
+    ///
+    /// The contract executor saves and clears the pair before a call and restores the pair after
+    /// the call. A nested contract call on the same thread then has its own count.
+    pub(crate) static VM_RESOURCES: Cell<(u64, i64)> = const { Cell::new((0, 0)) };
+}
+
+/// Add the cost of one statement exit to the VM resources of the current contract call.
+///
+/// Compiled code calls this function only when the contract has a VM resource table.
+pub extern "C" fn cairo_native__vm_resources_add(steps: u64, holes: i64) {
+    VM_RESOURCES.with(|resources| {
+        let (total_steps, total_holes) = resources.get();
+        resources.set((
+            total_steps.wrapping_add(steps),
+            total_holes.wrapping_add(holes),
+        ));
+    });
 }
 
 // TODO: This is already implemented on types-rs but there is no release

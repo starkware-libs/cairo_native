@@ -64,6 +64,8 @@ impl EmuContractExecutor {
             return_values: result.return_values,
             error_msg: result.error_msg,
             builtin_stats: Default::default(),
+            vm_steps: 0,
+            vm_memory_holes: 0,
         })
     }
 }

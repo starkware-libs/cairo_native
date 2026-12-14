@@ -53,6 +53,9 @@ pub enum Error {
     Compiler(#[from] CompilerError),
 
     #[error(transparent)]
+    VmResources(#[from] crate::metadata::vm_resources::VmResourcesError),
+
+    #[error(transparent)]
     EditStateError(#[from] EditStateError),
 
     #[error(transparent)]

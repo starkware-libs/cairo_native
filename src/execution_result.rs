@@ -71,6 +71,12 @@ pub struct ContractExecutionResult {
     pub return_values: Vec<Felt>,
     pub error_msg: Option<String>,
     pub builtin_stats: BuiltinStats,
+    /// Steps that the Cairo VM executes for the same call. Zero when the contract has no VM
+    /// resource table.
+    pub vm_steps: u64,
+    /// Memory holes that the Cairo VM reports for the same call. Zero when the contract has no VM
+    /// resource table.
+    pub vm_memory_holes: u64,
 }
 
 impl ContractExecutionResult {
@@ -172,6 +178,8 @@ impl ContractExecutionResult {
             failure_flag,
             error_msg,
             builtin_stats: result.builtin_stats,
+            vm_steps: 0,
+            vm_memory_holes: 0,
         })
     }
 }

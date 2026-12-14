@@ -351,6 +351,17 @@ fn build_divmod<'ctx, 'this>(
     let result_div = entry.append_op_result(arith::divui(lhs, rhs, location))?;
     let result_rem = entry.append_op_result(arith::remui(lhs, rhs, location))?;
 
+    // With this algorithm the CASM code takes one more step when the quotient is not less than
+    // the square root of the dividend bound.
+    if let BoundedIntDivRemAlgorithm::KnownSmallLhs { lhs_upper_sqrt } = &div_rem_algorithm {
+        if helper.vm_cost_choices(0).is_some() {
+            let bound =
+                entry.const_int_from_type(context, location, lhs_upper_sqrt, lhs.r#type())?;
+            let is_large = entry.cmpi(context, CmpiPredicate::Uge, result_div, bound, location)?;
+            helper.set_vm_cost_bits(context, entry, 0, &[is_large], location)?;
+        }
+    }
+
     helper.br(entry, 0, &[range_check, result_div, result_rem], location)
 }
 
@@ -765,6 +776,10 @@ fn build_to_felt252<'ctx, 'this>(
     helper.br(entry, 0, &[value], location)
 }
 
+/// High 128 bits of the Stark prime: `2^123 + 17 * 2^64`. The CASM code of `u128s_from_felt252`
+/// tests the high part of the value against this constant.
+const U128S_FROM_FELT252_MAX_HIGH: u128 = 10633823966279327296825105735305134080;
+
 fn build_u128s_from_felt252<'ctx, 'this>(
     context: &'ctx Context,
     _registry: &ProgramRegistry<CoreType, CoreLibfunc>,
@@ -797,6 +812,15 @@ fn build_u128s_from_felt252<'ctx, 'this>(
         1,
         is_wide,
     )?;
+
+    // For a wide value the CASM code takes one more step when the high part is the high part
+    // of the prime.
+    if helper.vm_cost_choices(1).is_some() {
+        let prime_high =
+            entry.const_int_from_type(context, location, U128S_FROM_FELT252_MAX_HIGH, target_ty)?;
+        let is_max_high = entry.cmpi(context, CmpiPredicate::Eq, hi, prime_high, location)?;
+        helper.set_vm_cost_bits(context, entry, 1, &[is_max_high], location)?;
+    }
 
     helper.cond_br(
         context,

@@ -41,6 +41,9 @@ use cairo_lang_sierra::{
     program_registry::ProgramRegistry,
 };
 use cairo_lang_sierra_type_size::get_type_size_map;
+use cairo_lang_starknet_classes::{
+    casm_contract_class::CasmContractClass, contract_class::ContractClass,
+};
 use num_bigint::BigUint;
 use num_traits::{Num, ToPrimitive};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -92,6 +95,8 @@ pub enum VmResourcesError {
     PathDependentResponse(usize),
     #[error("the program registry is not valid: {0}")]
     Registry(String),
+    #[error("the cost of statement {0} depends on its operands and no rule selects the cost")]
+    VariableCost(usize),
     #[error("the statement offsets do not match the program")]
     MalformedInput,
 }
@@ -611,6 +616,20 @@ impl<'a> StackAnalysis<'a> {
         Ok(change)
     }
 
+    /// Return true when the statement `index` jumps through a table.
+    fn has_jump_table(&mut self, index: usize) -> Result<bool, VmResourcesError> {
+        let (mut pc, end) = (self.statements[index].start, self.statements[index].end);
+        while pc < end {
+            let instruction = self.instruction(pc)?;
+            if instruction.jump_rel && !instruction.has_imm && !instruction.call && !instruction.jnz
+            {
+                return Ok(true);
+            }
+            pc += instruction.size;
+        }
+        Ok(false)
+    }
+
     /// Collect the costs of each exit of the statement `index`.
     ///
     /// The key is the offset of the exit. `None` is the key of a `ret` exit.
@@ -1013,12 +1032,50 @@ impl VmResourceTable {
                     .map(|target| sorted(Some(analysis.statements[*target].start)))
                     .collect()
             };
+            // A jump table reaches the first branch directly and each other branch through one
+            // row. The row targets do not tell the two forms apart when a branch target has no
+            // code, so select by the branch position.
+            if analysis.has_jump_table(index)? {
+                for (branch, costs) in branches.iter_mut().enumerate() {
+                    let kept = if branch == 0 {
+                        costs.first()
+                    } else {
+                        costs.last()
+                    };
+                    *costs = kept.copied().into_iter().collect();
+                }
+            }
             for (costs, holes) in branches.iter_mut().zip(response_holes) {
                 costs.iter_mut().for_each(|cost| cost.holes += holes);
             }
             exits.push(branches);
         }
         Ok(Self { exits })
+    }
+
+    /// Build the table of a contract class. The function compiles the class to CASM.
+    ///
+    /// The result is valid only when the VM executes the CASM of the same compiler version.
+    pub fn from_contract_class(class: &ContractClass) -> Result<Self, VmResourcesError> {
+        let invalid = |error: &dyn std::fmt::Display| VmResourcesError::Registry(error.to_string());
+        let extracted = class
+            .extract_sierra_program(false)
+            .map_err(|e| invalid(&e))?;
+        let program = extracted.program.clone();
+        let (casm, debug_info) = CasmContractClass::from_contract_class_with_debug_info(
+            class.clone(),
+            extracted,
+            false,
+            usize::MAX,
+        )
+        .map_err(|e| invalid(&e))?;
+        let bytecode: Vec<BigUint> = casm.bytecode.into_iter().map(|word| word.value).collect();
+        let offsets: Vec<(usize, usize)> = debug_info
+            .sierra_statement_info
+            .iter()
+            .map(|info| (info.start_offset, info.end_offset))
+            .collect();
+        Self::build(&program, &bytecode, &offsets)
     }
 
     /// Hole change of each instruction, by offset. For the validation against VM traces.

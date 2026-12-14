@@ -1092,6 +1092,8 @@ mod test {
         let blocks_arena = bumpalo::Bump::new();
         let mut metadata = MetadataStorage::new();
         let helper = LibfuncHelper {
+            // The nested helper never leaves the statement. The statement adds the cost.
+            vm_costs: None,
             module: &module,
             init_block: &block,
             builtin_costs_ptr: &Cell::new(None),

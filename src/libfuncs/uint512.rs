@@ -151,6 +151,18 @@ pub fn build_divmod_u256<'ctx, 'this>(
 
     let guarantee = entry.append_op_result(llvm::undef(guarantee_type, location))?;
 
+    if helper.vm_cost_choices(0).is_some() {
+        let divisor_lo = entry.extract_value(context, location, rhs_struct, i128_ty, 0)?;
+        let divisor_hi = entry.extract_value(context, location, rhs_struct, i128_ty, 1)?;
+        helper.set_vm_cost_of_wide_division(
+            context,
+            entry,
+            0,
+            [result_div.3, divisor_lo, divisor_hi, result_rem.1],
+            location,
+        )?;
+    }
+
     helper.br(
         entry,
         0,

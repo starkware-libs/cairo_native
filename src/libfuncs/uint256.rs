@@ -258,6 +258,18 @@ pub fn build_divmod<'ctx, 'this>(
     let op = entry.append_operation(llvm::undef(guarantee_type, location));
     let guarantee = op.result(0)?.into();
 
+    if helper.vm_cost_choices(0).is_some() {
+        let divisor_lo = entry.extract_value(context, location, rhs_struct, i128_ty, 0)?;
+        let divisor_hi = entry.extract_value(context, location, rhs_struct, i128_ty, 1)?;
+        helper.set_vm_cost_of_wide_division(
+            context,
+            entry,
+            0,
+            [result_div_hi, divisor_lo, divisor_hi, result_rem_hi],
+            location,
+        )?;
+    }
+
     helper.br(
         entry,
         0,
@@ -333,6 +345,9 @@ pub fn build_is_zero<'ctx, 'this>(
         .append_operation(arith::andi(val_lo_is_zero, val_hi_is_zero, location))
         .result(0)?
         .into();
+
+    // The CASM code tests the low limb first. A zero low limb costs one more step.
+    helper.set_vm_cost_bits(context, entry, 1, &[val_lo_is_zero], location)?;
 
     helper.cond_br(
         context,

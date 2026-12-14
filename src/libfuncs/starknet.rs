@@ -629,6 +629,9 @@ pub fn build_storage_base_address_from_felt252<'ctx, 'this>(
         location,
     ))?;
 
+    // The CASM code has one path for a value within the limit and one for the other values.
+    helper.set_vm_cost_bits(context, entry, 0, &[is_within_limit], location)?;
+
     helper.br(entry, 0, &[range_check, value], location)
 }
 

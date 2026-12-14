@@ -56,6 +56,7 @@ enum RuntimeBinding {
     Felt252Mul,
     Felt252Div,
     UintDivRem,
+    VmResourcesAdd,
     CircuitArithOperation,
     DictIntoEntries,
     QM31Add,
@@ -93,6 +94,7 @@ impl RuntimeBinding {
             Self::Felt252Mul => "cairo_native__felt252_mul",
             Self::Felt252Div => "cairo_native__felt252_div",
             Self::UintDivRem => "cairo_native__uint_div_rem",
+            Self::VmResourcesAdd => "cairo_native__vm_resources_add",
             Self::CircuitArithOperation => "cairo_native__circuit_arith_operation",
             Self::DictIntoEntries => "cairo_native__dict_into_entries",
             Self::QM31Add => "cairo_native__libfunc__qm31__qm31_add",
@@ -143,6 +145,7 @@ impl RuntimeBinding {
             Self::Felt252Mul => cairo_native__felt252_mul as *const (),
             Self::Felt252Div => cairo_native__felt252_div as *const (),
             Self::UintDivRem => cairo_native__uint_div_rem as *const (),
+            Self::VmResourcesAdd => cairo_native__vm_resources_add as *const (),
             Self::ArenaAlloc => cairo_native__arena_alloc as *const (),
             Self::ExtendedEuclideanAlgorithm(_) | Self::CircuitArithOperation => return None,
             #[cfg(feature = "with-cheatcode")]
@@ -207,6 +210,18 @@ impl RuntimeBindingsMeta {
         location: Location<'c>,
         binding: RuntimeBinding,
     ) -> Result<Value<'c, 'a>> {
+        self.declare(context, module, location, binding)?;
+        Self::load(context, block, location, binding)
+    }
+
+    /// Register if necessary the global that holds the address of the runtime function.
+    fn declare<'c>(
+        &mut self,
+        context: &'c Context,
+        module: &Module,
+        location: Location<'c>,
+        binding: RuntimeBinding,
+    ) -> Result<()> {
         if self.active_map.insert(binding) {
             module.body().append_operation(
                 ods::llvm::mlir_global(
@@ -221,7 +236,16 @@ impl RuntimeBindingsMeta {
                 .into(),
             );
         }
+        Ok(())
+    }
 
+    /// Load the address of a declared runtime function.
+    fn load<'c, 'a>(
+        context: &'c Context,
+        block: &'a Block<'c>,
+        location: Location<'c>,
+        binding: RuntimeBinding,
+    ) -> Result<Value<'c, 'a>> {
         let global_address = block.append_op_result(
             ods::llvm::mlir_addressof(
                 context,
@@ -408,6 +432,43 @@ impl RuntimeBindingsMeta {
                 .add_operands(&[quotient_ptr, remainder_ptr, dividend_ptr, divisor_ptr, len])
                 .build()?,
         ))
+    }
+
+    /// Register if necessary the global that holds the address of
+    /// `cairo_native__vm_resources_add`.
+    ///
+    /// Call this function one time for each statement that adds a VM cost. Then call
+    /// [`build_vm_resources_add`](Self::build_vm_resources_add) in each block that adds the cost.
+    pub fn declare_vm_resources_add<'c>(
+        &mut self,
+        context: &'c Context,
+        module: &Module,
+        location: Location<'c>,
+    ) -> Result<()> {
+        self.declare(context, module, location, RuntimeBinding::VmResourcesAdd)
+    }
+
+    /// Invoke `cairo_native__vm_resources_add` with a step count and a hole change. The two
+    /// values are 64-bit integers.
+    ///
+    /// The function loads the address in `block`, because an exit of a statement can be in a
+    /// block that the first block of the statement does not dominate. A tail call is an example.
+    pub fn build_vm_resources_add<'c, 'a>(
+        context: &'c Context,
+        block: &'a Block<'c>,
+        [steps, holes]: [Value<'c, 'a>; 2],
+        location: Location<'c>,
+    ) -> Result<()>
+    where
+        'c: 'a,
+    {
+        let function = Self::load(context, block, location, RuntimeBinding::VmResourcesAdd)?;
+        block.append_operation(
+            OperationBuilder::new("llvm.call", location)
+                .add_operands(&[function, steps, holes])
+                .build()?,
+        );
+        Ok(())
     }
 
     /// Register if necessary, then invoke `cairo_native__felt252_div`, which
@@ -1067,6 +1128,7 @@ pub fn setup_runtime(find_symbol_ptr: impl Fn(&str) -> Option<*mut c_void>) {
         RuntimeBinding::Felt252Mul,
         RuntimeBinding::Felt252Div,
         RuntimeBinding::UintDivRem,
+        RuntimeBinding::VmResourcesAdd,
         #[cfg(feature = "with-cheatcode")]
         RuntimeBinding::VtableCheatcode,
     ] {

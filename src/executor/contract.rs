@@ -44,10 +44,10 @@ use crate::{
         SEGMENT_ARENA_BUILTIN_SIZE,
     },
     executor::{invoke_trampoline, InvocationGuard},
-    metadata::{runtime_bindings::setup_runtime, ExportedFunctions},
+    metadata::{runtime_bindings::setup_runtime, vm_resources::VmResourceTable, ExportedFunctions},
     module::NativeModule,
     native_assert, native_panic,
-    runtime::BLAKE_CALL_COUNT,
+    runtime::{BLAKE_CALL_COUNT, VM_RESOURCES},
     starknet::{handler::StarknetSyscallHandlerCallbacks, StarknetSyscallHandler},
     statistics::{SierraDeclaredTypeStats, SierraFuncStats, Statistics},
     types::TypeBuilder,
@@ -109,6 +109,9 @@ pub struct AotContractExecutor {
 pub struct NativeContractInfo {
     pub version: ContractInfoVersion,
     pub entry_points: BTreeMap<Felt, EntryPointInfo>,
+    /// True when each call reports the step count and the memory hole count of the Cairo VM.
+    #[serde(default)]
+    pub vm_resources: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -227,7 +230,36 @@ impl AotContractExecutor {
         opt_level: OptLevel,
         stats: Option<&mut Statistics>,
     ) -> Result<Option<()>> {
+        Self::compile_into_with_vm_resources(
+            program,
+            entry_points,
+            sierra_version,
+            output_path,
+            opt_level,
+            stats,
+            None,
+        )
+    }
+
+    /// Compile a program into a shared library that counts the VM resources of each call.
+    ///
+    /// ## VM resources
+    ///
+    /// With `vm_resources`, each call reports the step count and the memory hole count that the
+    /// Cairo VM reports for the same call. Build the table from the CASM class that the VM
+    /// executes. See [`VmResourceTable`]. Without a table the function is
+    /// [`compile_into`](Self::compile_into).
+    pub fn compile_into_with_vm_resources(
+        program: &Program,
+        entry_points: &ContractEntryPoints,
+        sierra_version: VersionId,
+        output_path: impl Into<PathBuf>,
+        opt_level: OptLevel,
+        stats: Option<&mut Statistics>,
+        vm_resources: Option<VmResourceTable>,
+    ) -> Result<Option<()>> {
         let output_path = output_path.into();
+        let has_vm_resources = vm_resources.is_some();
         let lock_file = match LockFile::new(&output_path)? {
             Some(x) => x,
             None => return Ok(None),
@@ -285,6 +317,7 @@ impl AotContractExecutor {
                 .map(|x| x.function_idx as u64)
                 .collect(),
             )),
+            vm_resources,
         )?;
 
         if let Some(&mut ref mut stats) = stats {
@@ -407,6 +440,7 @@ impl AotContractExecutor {
             serde_json::to_string(&NativeContractInfo {
                 version: ContractInfoVersion::V0,
                 entry_points: entry_point_mappings,
+                vm_resources: has_vm_resources,
             })?,
         )?;
 
@@ -455,6 +489,12 @@ impl AotContractExecutor {
         Ok(Some(executor))
     }
 
+    /// Return true when each call reports the step count and the memory hole count of the Cairo
+    /// VM. Only such a contract can run a call that is metered in VM steps.
+    pub fn has_vm_resources(&self) -> bool {
+        self.contract_info.vm_resources
+    }
+
     /// Runs the entry point by the given selector.
     ///
     /// - selector: The selector of the entry point to run.
@@ -496,6 +536,8 @@ impl AotContractExecutor {
             #[cfg(feature = "with-cheatcode")]
             None,
         );
+        // A nested contract call on this thread has its own VM resource count.
+        let outer_vm_resources = VM_RESOURCES.replace((0, 0));
 
         //  it can vary from contract to contract thats why we need to store/ load it.
         let builtins_size: usize = self.contract_info.entry_points[&selector]
@@ -726,6 +768,7 @@ impl AotContractExecutor {
         // Get the blake call count from the global counter (blake doesn't have a buffer-based counter
         // like other builtins, so it's tracked globally via the blake libfuncs on each invocation)
         builtin_stats.blake = BLAKE_CALL_COUNT.with(|c| c.get()) as usize;
+        let (vm_steps, vm_memory_holes) = VM_RESOURCES.replace(outer_vm_resources);
         drop(invocation_guard);
 
         #[cfg(feature = "with-mem-tracing")]
@@ -737,6 +780,9 @@ impl AotContractExecutor {
             return_values: array_value,
             error_msg,
             builtin_stats,
+            vm_steps,
+            // The hole count of a complete call is not negative.
+            vm_memory_holes: u64::try_from(vm_memory_holes).unwrap_or_default(),
         })
     }
 

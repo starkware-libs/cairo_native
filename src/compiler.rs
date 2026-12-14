@@ -51,7 +51,9 @@ use crate::{
     libfuncs::{BranchArg, LibfuncBuilder, LibfuncHelper},
     metadata::{
         gas::{GasCost, GasMetadata},
+        runtime_bindings::RuntimeBindingsMeta,
         tail_recursion::TailRecursionMeta,
+        vm_resources::{VmResourceTable, VmResourcesError},
         ExportedFunctions, MetadataStorage,
     },
     native_assert, native_panic,
@@ -601,8 +603,34 @@ fn compile_func(
                         }
                     }
 
+                    // Load the cost function only for a statement that has a cost.
+                    let vm_costs = match metadata
+                        .get::<VmResourceTable>()
+                        .map(|table| table.exits[statement_idx.0].clone())
+                    {
+                        Some(exits)
+                            if exits
+                                .iter()
+                                .flatten()
+                                .any(|cost| cost.steps != 0 || cost.holes != 0) =>
+                        {
+                            metadata
+                                .get_mut::<RuntimeBindingsMeta>()
+                                .ok_or(Error::MissingMetadata)?
+                                .declare_vm_resources_add(context, module, location)?;
+                            Some(crate::libfuncs::VmCostEmitter {
+                                context,
+                                exits,
+                                statement: statement_idx.0,
+                                indexes: Default::default(),
+                            })
+                        }
+                        _ => None,
+                    };
+
                     #[allow(unused_mut)]
                     let mut helper = LibfuncHelper {
+                        vm_costs,
                         module,
                         init_block: &pre_entry_block,
                         builtin_costs_ptr: &builtin_costs_ptr,
@@ -741,6 +769,45 @@ fn compile_func(
                     let mut values = state.take_vars(var_ids.iter())?;
 
                     let mut block = *block;
+
+                    // A deferred return statement is compiled again later. Add the cost only in
+                    // the compilation that emits the statement. In a tail-recursive function the
+                    // block runs one time for each recursion level, as the `ret` does in the VM.
+                    let is_deferred = is_recursive && tailrec_state.is_none();
+                    let return_cost = metadata
+                        .get::<VmResourceTable>()
+                        .map(|table| table.exits[statement_idx.0][0].clone());
+                    if let (false, Some(costs)) = (is_deferred, return_cost) {
+                        match costs.as_slice() {
+                            [] => {}
+                            [cost] => {
+                                metadata
+                                    .get_mut::<RuntimeBindingsMeta>()
+                                    .ok_or(Error::MissingMetadata)?
+                                    .declare_vm_resources_add(context, module, location)?;
+                                let steps = block.const_int(
+                                    context,
+                                    location,
+                                    cost.steps,
+                                    crate::libfuncs::VM_COST_BITS,
+                                )?;
+                                let holes = block.const_int(
+                                    context,
+                                    location,
+                                    cost.holes,
+                                    crate::libfuncs::VM_COST_BITS,
+                                )?;
+                                RuntimeBindingsMeta::build_vm_resources_add(
+                                    context,
+                                    &block,
+                                    [steps, holes],
+                                    location,
+                                )?;
+                            }
+                            _ => Err(VmResourcesError::VariableCost(statement_idx.0))?,
+                        }
+                    }
+
                     if is_recursive {
                         match tailrec_state {
                             None => {

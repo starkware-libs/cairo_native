@@ -4,7 +4,11 @@
 
 use crate::{
     error::{panic::ToNativeAssertError, Error as CoreLibfuncBuilderError, Result},
-    metadata::MetadataStorage,
+    metadata::{
+        runtime_bindings::RuntimeBindingsMeta,
+        vm_resources::{Cost, VmResourcesError},
+        MetadataStorage,
+    },
     native_panic,
     types::TypeBuilder,
     utils::ProgramRegistryExt,
@@ -27,7 +31,7 @@ use cairo_lang_sierra::{
 use itertools::Itertools;
 use melior::{
     dialect::{
-        arith::{self},
+        arith::{self, CmpiPredicate},
         cf, llvm, ods,
     },
     helpers::{ArithBlockExt, BuiltinBlockExt, LlvmBlockExt},
@@ -35,13 +39,14 @@ use melior::{
         attribute::{FlatSymbolRefAttribute, StringAttribute, TypeAttribute},
         operation::OperationBuilder,
         r#type::IntegerType,
-        Attribute, Block, BlockLike, BlockRef, Location, Module, Region, Value,
+        Attribute, Block, BlockLike, BlockRef, Location, Module, Region, Value, ValueLike,
     },
     Context,
 };
 use num_bigint::BigInt;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::HashMap,
     error::Error,
     ops::Deref,
     sync::atomic::{AtomicBool, Ordering},
@@ -293,6 +298,21 @@ impl LibfuncBuilder for CoreConcreteLibfunc {
 /// This helper is necessary because the statement following the current one may not have the same
 /// arguments as the results returned by the current statement. Because of that, a direct jump
 /// cannot be made and some processing is required.
+/// Bit width of the two arguments of `cairo_native__vm_resources_add`.
+pub const VM_COST_BITS: u32 = 64;
+
+/// VM resource cost of one statement, and the means to add it at run time.
+pub struct VmCostEmitter<'ctx, 'this> {
+    /// MLIR context of the module.
+    pub context: &'ctx Context,
+    /// Possible costs of each exit of the statement, in ascending order.
+    pub exits: Vec<Vec<Cost>>,
+    /// Index of the statement, for error reports.
+    pub statement: usize,
+    /// Position of the cost that each exit takes. Only for an exit with more than one cost.
+    pub indexes: RefCell<HashMap<usize, Value<'ctx, 'this>>>,
+}
+
 pub struct LibfuncHelper<'ctx, 'this>
 where
     'this: 'ctx,
@@ -308,6 +328,10 @@ where
 
     pub branches: Vec<(&'this Block<'ctx>, Vec<BranchArg<'ctx, 'this>>)>,
     pub results: Vec<Vec<Cell<Option<Value<'ctx, 'this>>>>>,
+
+    /// Emitter of the VM resource cost of the statement. `None` when the contract has no VM
+    /// resource table or when every exit of the statement has no cost.
+    pub vm_costs: Option<VmCostEmitter<'ctx, 'this>>,
 
     #[cfg(feature = "with-libfunc-profiling")]
     // Since function calls don't get profiled, this field is optional
@@ -468,6 +492,10 @@ where
             location,
         )?;
 
+        if let Some(cost) = self.vm_cost(block, branch, location)? {
+            self.emit_vm_cost(block, cost, location)?;
+        }
+
         block.append_operation(cf::br(successor, &destination_operands, location));
         Ok(())
     }
@@ -531,6 +559,23 @@ where
         #[cfg(feature = "with-libfunc-profiling")]
         self.push_profiler_frame(context, self.module, block, location)?;
 
+        let costs = [
+            self.vm_cost(block, branches[0], location)?,
+            self.vm_cost(block, branches[1], location)?,
+        ];
+        if costs.iter().any(Option::is_some) {
+            let zero = block.const_int(context, location, 0, VM_COST_BITS)?;
+            let [cost_true, cost_false] = costs.map(|cost| cost.unwrap_or([zero, zero]));
+            let mut cost = [zero, zero];
+            for (cost, (if_true, if_false)) in
+                cost.iter_mut().zip(cost_true.into_iter().zip(cost_false))
+            {
+                *cost = block
+                    .append_op_result(arith::select(condition, if_true, if_false, location))?;
+            }
+            self.emit_vm_cost(block, cost, location)?;
+        }
+
         block.append_operation(cf::cond_br(
             context,
             condition,
@@ -541,6 +586,166 @@ where
             location,
         ));
         Ok(())
+    }
+
+    /// Return the possible costs of exit `branch` when the libfunc must select one of them.
+    ///
+    /// The libfunc then calls [`set_vm_cost_index`](Self::set_vm_cost_index) before it branches.
+    pub fn vm_cost_choices(&self, branch: usize) -> Option<&[Cost]> {
+        let costs = self.vm_costs.as_ref()?.exits.get(branch)?;
+        (costs.len() > 1).then_some(costs.as_slice())
+    }
+
+    /// Select the cost of exit `branch`. `index` is a 64-bit integer: the position of the cost in
+    /// the ascending list that [`vm_cost_choices`](Self::vm_cost_choices) returns.
+    pub fn set_vm_cost_index(&self, branch: usize, index: Value<'ctx, 'this>) {
+        if let Some(emitter) = &self.vm_costs {
+            emitter.indexes.borrow_mut().insert(branch, index);
+        }
+    }
+
+    /// Select the cost of exit `branch` from conditions. Condition `i` is one bit of the position:
+    /// it adds `2^i` when it holds. The function does nothing when the exit has one cost.
+    ///
+    /// The conditions come from the CASM code of the libfunc. If the exit does not have one cost
+    /// for each combination of the conditions, the CASM code is not the expected one and the
+    /// function returns [`VmResourcesError::VariableCost`].
+    pub fn set_vm_cost_bits(
+        &self,
+        context: &'ctx Context,
+        block: &'this Block<'ctx>,
+        branch: usize,
+        conditions: &[Value<'ctx, 'this>],
+        location: Location<'ctx>,
+    ) -> Result<()> {
+        let (Some(emitter), Some(choices)) = (&self.vm_costs, self.vm_cost_choices(branch)) else {
+            return Ok(());
+        };
+        if choices.len() != 1 << conditions.len() {
+            Err(VmResourcesError::VariableCost(emitter.statement))?;
+        }
+        let ty = IntegerType::new(context, VM_COST_BITS).into();
+        let mut index = block.const_int(context, location, 0, VM_COST_BITS)?;
+        for (bit, condition) in conditions.iter().enumerate() {
+            let condition = block.extui(*condition, ty, location)?;
+            let shift = block.const_int(context, location, bit, VM_COST_BITS)?;
+            let condition = block.append_op_result(arith::shli(condition, shift, location))?;
+            index = block.append_op_result(arith::ori(index, condition, location))?;
+        }
+        self.set_vm_cost_index(branch, index);
+        Ok(())
+    }
+
+    /// Select the cost of exit `branch` of a division of a wide integer by a `u256`.
+    ///
+    /// The values are the 128-bit limbs that the CASM code tests: the most significant limb of
+    /// the quotient, the two limbs of the divisor and the most significant limb of the remainder.
+    ///
+    /// ## Rule
+    ///
+    /// - The CASM code takes one more step when the top quotient limb is not zero and is not
+    ///   less than the low divisor limb.
+    /// - The CASM code takes more steps and leaves fewer holes when the high divisor limb is
+    ///   equal to the high remainder limb.
+    pub fn set_vm_cost_of_wide_division(
+        &self,
+        context: &'ctx Context,
+        block: &'this Block<'ctx>,
+        branch: usize,
+        [quotient_top, divisor_lo, divisor_hi, remainder_hi]: [Value<'ctx, 'this>; 4],
+        location: Location<'ctx>,
+    ) -> Result<()> {
+        if self.vm_cost_choices(branch).is_none() {
+            return Ok(());
+        }
+        let zero = block.const_int_from_type(context, location, 0, quotient_top.r#type())?;
+        let is_not_zero = block.cmpi(context, CmpiPredicate::Ne, quotient_top, zero, location)?;
+        let is_not_less = block.cmpi(
+            context,
+            CmpiPredicate::Uge,
+            quotient_top,
+            divisor_lo,
+            location,
+        )?;
+        let extra_step = block.append_op_result(arith::andi(is_not_zero, is_not_less, location))?;
+        let high_is_equal = block.cmpi(
+            context,
+            CmpiPredicate::Eq,
+            divisor_hi,
+            remainder_hi,
+            location,
+        )?;
+        self.set_vm_cost_bits(
+            context,
+            block,
+            branch,
+            &[extra_step, high_is_equal],
+            location,
+        )
+    }
+
+    /// Build the step count and the hole change of exit `branch`. Return `None` when the exit has
+    /// no cost.
+    fn vm_cost(
+        &self,
+        block: &'this Block<'ctx>,
+        branch: usize,
+        location: Location<'ctx>,
+    ) -> Result<Option<[Value<'ctx, 'this>; 2]>> {
+        let Some(emitter) = &self.vm_costs else {
+            return Ok(None);
+        };
+        let context = emitter.context;
+        let constants = |cost: &Cost| -> Result<[Value<'ctx, 'this>; 2]> {
+            Ok([
+                block.const_int(context, location, cost.steps, VM_COST_BITS)?,
+                block.const_int(context, location, cost.holes, VM_COST_BITS)?,
+            ])
+        };
+        match emitter.exits[branch].as_slice() {
+            // No path reaches the exit.
+            [] => Ok(None),
+            [cost] if cost.steps == 0 && cost.holes == 0 => Ok(None),
+            [cost] => Ok(Some(constants(cost)?)),
+            [first, rest @ ..] => {
+                let index = *emitter
+                    .indexes
+                    .borrow()
+                    .get(&branch)
+                    .ok_or(VmResourcesError::VariableCost(emitter.statement))?;
+                let mut selected = constants(first)?;
+                for (position, cost) in rest.iter().enumerate() {
+                    let position =
+                        block.const_int(context, location, position + 1, VM_COST_BITS)?;
+                    let is_selected =
+                        block.cmpi(context, CmpiPredicate::Eq, index, position, location)?;
+                    for (selected, constant) in selected.iter_mut().zip(constants(cost)?) {
+                        *selected = block.append_op_result(arith::select(
+                            is_selected,
+                            constant,
+                            *selected,
+                            location,
+                        ))?;
+                    }
+                }
+                Ok(Some(selected))
+            }
+        }
+    }
+
+    /// Call the runtime function that adds `cost` to the VM resources of the contract call.
+    fn emit_vm_cost(
+        &self,
+        block: &'this Block<'ctx>,
+        cost: [Value<'ctx, 'this>; 2],
+        location: Location<'ctx>,
+    ) -> Result<()> {
+        match &self.vm_costs {
+            Some(emitter) => {
+                RuntimeBindingsMeta::build_vm_resources_add(emitter.context, block, cost, location)
+            }
+            None => Ok(()),
+        }
     }
 
     #[cfg(feature = "with-libfunc-profiling")]

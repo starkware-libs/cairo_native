@@ -113,6 +113,8 @@ pub fn build_get<'ctx, 'this>(
             let block = region.append_block(Block::new(&[]));
 
             let helper = LibfuncHelper {
+                // The nested helper never leaves the statement. The statement adds the cost.
+                vm_costs: None,
                 module: helper.module,
                 init_block: helper.init_block,
                 // The nested helper builds a separate region. Do not share the cache.
