@@ -845,7 +845,7 @@ impl<'a> ResponseAnalysis<'a> {
             .iter()
             .map(|argument| state.variables.remove(&argument.id))
             .collect();
-        let mut set = |state: &mut ResponseState, variable: u64, cells: VariableCells| {
+        let set = |state: &mut ResponseState, variable: u64, cells: VariableCells| {
             if cells.iter().any(Option::is_some) {
                 state.variables.insert(variable, cells);
             }
@@ -995,7 +995,7 @@ impl VmResourceTable {
         let response_holes = ResponseAnalysis::new(program)?.run()?;
 
         let mut exits = Vec::with_capacity(analysis.statements.len());
-        for index in 0..analysis.statements.len() {
+        for (index, response_holes) in response_holes.iter().enumerate() {
             let costs = analysis.statement_costs(index)?;
             let sorted = |key: Option<usize>| -> Vec<Cost> {
                 costs
@@ -1013,7 +1013,7 @@ impl VmResourceTable {
                     .map(|target| sorted(Some(analysis.statements[*target].start)))
                     .collect()
             };
-            for (costs, holes) in branches.iter_mut().zip(&response_holes[index]) {
+            for (costs, holes) in branches.iter_mut().zip(response_holes) {
                 costs.iter_mut().for_each(|cost| cost.holes += holes);
             }
             exits.push(branches);
