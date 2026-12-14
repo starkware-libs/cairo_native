@@ -265,7 +265,7 @@ impl PedersenTables {
             let mut table = Vec::with_capacity(PEDERSEN_WINDOW_SIZE * 32);
             Self::push_windows(&mut table, low_base, PEDERSEN_LOW_BYTES);
             Self::push_windows(&mut table, high_base, 1);
-            table
+            Self::to_affine(&table)
         };
 
         Self {
@@ -279,21 +279,44 @@ impl PedersenTables {
     /// Append `window_count` windows of multiples of `base` to `table`.
     ///
     /// Window `k` holds `d * 256^k * base` for each `d` from 1 to 255.
-    fn push_windows(table: &mut Vec<AffinePoint>, base: &AffinePoint, window_count: usize) {
+    fn push_windows(table: &mut Vec<ProjectivePoint>, base: &AffinePoint, window_count: usize) {
         let mut window_base = ProjectivePoint::from_affine_unchecked(base.x(), base.y());
         for _ in 0..window_count {
             let mut multiple = window_base.clone();
             for _ in 0..PEDERSEN_WINDOW_SIZE {
-                table.push(
-                    multiple
-                        .to_affine()
-                        .expect("a small multiple of a base point is not the identity point"),
-                );
+                table.push(multiple.clone());
                 multiple += &window_base;
             }
             // After 255 additions, `multiple == 256 * window_base`.
             window_base = multiple;
         }
+    }
+
+    /// Convert the points to affine coordinates with one field inversion.
+    ///
+    /// One inversion for each point makes the construction of the tables 10 times slower. No
+    /// point is the identity point, because each point is a small multiple of a base point.
+    fn to_affine(points: &[ProjectivePoint]) -> Vec<AffinePoint> {
+        // `prefixes[i]` is the product of the `z` coordinates of the points before point `i`.
+        let mut prefixes = Vec::with_capacity(points.len());
+        let mut product = Felt::ONE;
+        for point in points {
+            prefixes.push(product);
+            product *= point.z();
+        }
+
+        // `inverse` is the inverse of the product of the `z` coordinates of points `0..=i`.
+        let mut inverse = product
+            .inverse()
+            .expect("the z coordinate of a point that is not the identity is not zero");
+        let mut affine_points = vec![AffinePoint::identity(); points.len()];
+        for (i, point) in points.iter().enumerate().rev() {
+            let z_inverse = inverse * prefixes[i];
+            inverse *= point.z();
+            affine_points[i] =
+                AffinePoint::new_unchecked(point.x() * z_inverse, point.y() * z_inverse);
+        }
+        affine_points
     }
 }
 
