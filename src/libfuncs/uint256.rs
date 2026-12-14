@@ -5,6 +5,7 @@ use crate::{
     error::Result,
     metadata::{
         runtime_bindings::{ExtendedEuclideanWidth, RuntimeBindingsMeta},
+        vm_resources::Cost,
         MetadataStorage,
     },
     utils::ProgramRegistryExt,
@@ -446,20 +447,38 @@ pub fn build_square_root<'ctx, 'this>(
     helper.br(entry, 0, &[range_check, result], location)
 }
 
-/// VM cost `(steps, holes)` of `u256_guarantee_inv_mod_n` when the inverse exists and its high
+/// VM cost of `u256_guarantee_inv_mod_n` when the inverse exists and its high
 /// limb is not equal to the high limb of the modulus.
-const INVERSE_COST: (u64, i64) = (37, 3);
+const INVERSE_COST: Cost = Cost {
+    steps: 37,
+    holes: 3,
+};
 /// VM cost when the inverse exists and the two high limbs are equal.
-const INVERSE_EQUAL_HIGH_COST: (u64, i64) = (40, 1);
+const INVERSE_EQUAL_HIGH_COST: Cost = Cost {
+    steps: 40,
+    holes: 1,
+};
 /// VM cost when no inverse exists because the modulus is 1.
-const NO_INVERSE_MODULUS_ONE_COST: (u64, i64) = (23, 0);
+const NO_INVERSE_MODULUS_ONE_COST: Cost = Cost {
+    steps: 23,
+    holes: 0,
+};
 /// VM cost when no inverse exists and the reported divisor fits in 128 bits.
-const NO_INVERSE_NARROW_DIVISOR_COST: (u64, i64) = (21, 0);
+const NO_INVERSE_NARROW_DIVISOR_COST: Cost = Cost {
+    steps: 21,
+    holes: 0,
+};
 /// VM cost when no inverse exists and the high limb of the reported divisor is not zero and is
 /// less than `2^64`.
-const NO_INVERSE_SMALL_HIGH_COST: (u64, i64) = (20, 1);
+const NO_INVERSE_SMALL_HIGH_COST: Cost = Cost {
+    steps: 20,
+    holes: 1,
+};
 /// VM cost when no inverse exists and the high limb of the reported divisor is `2^64` or more.
-const NO_INVERSE_LARGE_HIGH_COST: (u64, i64) = (21, 1);
+const NO_INVERSE_LARGE_HIGH_COST: Cost = Cost {
+    steps: 21,
+    holes: 1,
+};
 
 /// Select the VM cost of the exit of `u256_guarantee_inv_mod_n` that reports no inverse.
 ///
@@ -478,7 +497,7 @@ fn set_no_inverse_vm_cost<'ctx, 'this>(
     location: Location<'ctx>,
 ) -> Result<()> {
     const NO_INVERSE_BRANCH: usize = 1;
-    let position = |cost: (u64, i64)| helper.vm_cost_position(NO_INVERSE_BRANCH, cost.0, cost.1);
+    let position = |cost: Cost| helper.vm_cost_position(NO_INVERSE_BRANCH, cost);
     let (Some(modulus_one), Some(narrow), Some(small_high), Some(large_high)) = (
         position(NO_INVERSE_MODULUS_ONE_COST)?,
         position(NO_INVERSE_NARROW_DIVISOR_COST)?,
@@ -800,8 +819,8 @@ pub fn build_u256_guarantee_inv_mod_n<'ctx, 'this>(
     // The CASM code proves that the inverse is less than the modulus. The proof takes more
     // steps when the high limbs of the two values are equal.
     if let (Some(different), Some(equal)) = (
-        helper.vm_cost_position(0, INVERSE_COST.0, INVERSE_COST.1)?,
-        helper.vm_cost_position(0, INVERSE_EQUAL_HIGH_COST.0, INVERSE_EQUAL_HIGH_COST.1)?,
+        helper.vm_cost_position(0, INVERSE_COST)?,
+        helper.vm_cost_position(0, INVERSE_EQUAL_HIGH_COST)?,
     ) {
         let rhs_hi = entry.shrui(rhs, k128, location)?;
         let inv_hi = entry.shrui(inv, k128, location)?;
