@@ -489,6 +489,15 @@ impl AotContractExecutor {
         Ok(Some(executor))
     }
 
+    /// Return the VM steps that the contract call running on this thread has counted so far.
+    ///
+    /// A syscall handler calls this function to stop a call that has used more steps than its
+    /// budget. Compiled code cannot stop between two syscalls. The steps of inner calls are not
+    /// included.
+    pub fn current_vm_steps() -> u64 {
+        VM_RESOURCES.get().0
+    }
+
     /// Return true when each call reports the step count and the memory hole count of the Cairo
     /// VM. Only such a contract can run a call that is metered in VM steps.
     pub fn has_vm_resources(&self) -> bool {

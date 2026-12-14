@@ -40,7 +40,7 @@ fn main() -> anyhow::Result<()> {
         load_sierra_program_from_file(&args.path)?;
 
     let mut stats_with_path = args.stats.map(|path| (Statistics::default(), path));
-    let stats = stats_with_path.as_mut().map(|v| &mut v.0);
+    let mut stats = stats_with_path.as_mut().map(|v| &mut v.0);
 
     // The caller loads the library. Loading it here has no use.
     let vm_resources = if args.vm_resources {
@@ -55,17 +55,31 @@ fn main() -> anyhow::Result<()> {
         None
     };
 
-    AotContractExecutor::compile_into_with_vm_resources(
-        &sierra_program,
-        &contract_class.entry_points_by_type,
-        sierra_version,
-        args.output.clone(),
-        args.opt_level.into(),
-        stats,
-        vm_resources,
-    )
-    .context("Error compiling Sierra program.")?
-    .with_context(|| format!("Failed to take lock on path {}", args.output.display()))?;
+    let compile = |vm_resources, stats: Option<&mut Statistics>| {
+        AotContractExecutor::compile_into_with_vm_resources(
+            &sierra_program,
+            &contract_class.entry_points_by_type,
+            sierra_version,
+            args.output.clone(),
+            args.opt_level.into(),
+            stats,
+            vm_resources,
+        )
+    };
+    let result = match compile(vm_resources, stats.as_deref_mut()) {
+        // A libfunc has a cost that no rule selects. Compile the contract with no counters.
+        Err(cairo_native::error::Error::VmResources(error)) => {
+            eprintln!("No VM resource counters: {error}.");
+            if let Some(stats) = stats.as_deref_mut() {
+                *stats = Statistics::default();
+            }
+            compile(None, stats)
+        }
+        result => result,
+    };
+    result
+        .context("Error compiling Sierra program.")?
+        .with_context(|| format!("Failed to take lock on path {}", args.output.display()))?;
 
     if let Some((stats, path)) = stats_with_path {
         fs::write(path.with_extension("json"), serde_json::to_string(&stats)?)?;

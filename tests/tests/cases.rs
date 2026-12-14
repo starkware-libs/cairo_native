@@ -257,6 +257,7 @@ fn test_blake_builtin_counter() {
 #[test_case("contracts/cairo_vm/fib.contract.json", &[10, 10, 10])]
 #[test_case("contracts/cairo_vm/less_than.contract.json", &[10])]
 #[test_case("contracts/cairo_vm/linear_split.contract.json", &[10])]
+#[test_case("contracts/cairo_vm/u256_sqrt.contract.json", &[100])]
 #[test_case("contracts/cairo_vm/uint512_div_mod.contract.json", &[])]
 #[test_case("contracts/cairo_vm/widemul128.contract.json", &[100, 100])]
 fn test_contract_vm_resources(name: &str, args: &[u128]) {
@@ -314,37 +315,11 @@ fn test_contract_vm_resources(name: &str, args: &[u128]) {
 /// A contract whose VM cost has no rule is rejected, and never compiled with wrong counters.
 #[test]
 fn test_contract_without_vm_resources() {
-    use cairo_native::{
-        error::Error,
-        executor::AotContractExecutor,
-        metadata::vm_resources::{VmResourceTable, VmResourcesError},
-        OptLevel,
-    };
+    use cairo_native::metadata::vm_resources::{VmResourceTable, VmResourcesError};
 
     // The Blake opcodes have no cost rule in the table.
     let contract = load_contract("contracts/cairo_vm/heavy_blake2s.contract.json");
     let error = VmResourceTable::from_contract_class(&contract).unwrap_err();
     println!("heavy_blake2s: {error}");
     assert!(matches!(error, VmResourcesError::UnsupportedInstruction(_)));
-
-    // The cost of `u256_sqrt` depends on its operand and the libfunc selects no cost.
-    let contract = load_contract("contracts/cairo_vm/u256_sqrt.contract.json");
-    let table = VmResourceTable::from_contract_class(&contract).unwrap();
-    let extracted = contract.extract_sierra_program(false).unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    let error = AotContractExecutor::compile_into_with_vm_resources(
-        &extracted.program,
-        &contract.entry_points_by_type,
-        extracted.sierra_version,
-        directory.path().join("contract"),
-        OptLevel::Default,
-        None,
-        Some(table),
-    )
-    .unwrap_err();
-    println!("u256_sqrt: {error}");
-    assert!(matches!(
-        error,
-        Error::VmResources(VmResourcesError::VariableCost(_))
-    ));
 }

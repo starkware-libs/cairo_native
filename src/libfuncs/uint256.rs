@@ -1,6 +1,6 @@
 //! # `u256`-related libfuncs
 
-use super::{increment_builtin_counter_by, LibfuncHelper};
+use super::{increment_builtin_counter_by, LibfuncHelper, VM_COST_BITS};
 use crate::{
     error::Result,
     metadata::{
@@ -23,11 +23,11 @@ use melior::{
         arith::{self, CmpiPredicate},
         cf, llvm,
     },
-    helpers::{BuiltinBlockExt, LlvmBlockExt},
+    helpers::{ArithBlockExt, BuiltinBlockExt, LlvmBlockExt},
     ir::{
         attribute::{DenseI64ArrayAttribute, IntegerAttribute},
         r#type::IntegerType,
-        Block, BlockLike, Location, Value,
+        Block, BlockLike, Location, Value, ValueLike,
     },
     Context,
 };
@@ -410,7 +410,125 @@ pub fn build_square_root<'ctx, 'this>(
         arg_hi,
     )?;
 
+    // The CASM code proves `2 * sqrt - remainder >= 0` on one of two paths. The path for a
+    // difference below `2^128` leaves one more memory hole.
+    if helper.vm_cost_choices(0).is_some() {
+        let i256_ty = IntegerType::new(context, 256).into();
+        let k1 = entry.const_int_from_type(context, location, 1, i256_ty)?;
+        let k128 = entry.const_int_from_type(context, location, 128, i256_ty)?;
+        let value = entry.append_op_result(arith::ori(
+            entry.shli(entry.extui(arg_hi, i256_ty, location)?, k128, location)?,
+            entry.extui(arg_lo, i256_ty, location)?,
+            location,
+        ))?;
+        let sqrt = entry.extui(result, i256_ty, location)?;
+        let remainder = entry.append_op_result(arith::subi(
+            value,
+            entry.muli(sqrt, sqrt, location)?,
+            location,
+        ))?;
+        let difference = entry.append_op_result(arith::subi(
+            entry.shli(sqrt, k1, location)?,
+            remainder,
+            location,
+        ))?;
+        let k0 = entry.const_int_from_type(context, location, 0, i256_ty)?;
+        let is_below_limit = entry.cmpi(
+            context,
+            CmpiPredicate::Eq,
+            entry.shrui(difference, k128, location)?,
+            k0,
+            location,
+        )?;
+        helper.set_vm_cost_bits(context, entry, 0, &[is_below_limit], location)?;
+    }
+
     helper.br(entry, 0, &[range_check, result], location)
+}
+
+/// VM cost `(steps, holes)` of `u256_guarantee_inv_mod_n` when the inverse exists and its high
+/// limb is not equal to the high limb of the modulus.
+const INVERSE_COST: (u64, i64) = (37, 3);
+/// VM cost when the inverse exists and the two high limbs are equal.
+const INVERSE_EQUAL_HIGH_COST: (u64, i64) = (40, 1);
+/// VM cost when no inverse exists because the modulus is 1.
+const NO_INVERSE_MODULUS_ONE_COST: (u64, i64) = (23, 0);
+/// VM cost when no inverse exists and the reported divisor fits in 128 bits.
+const NO_INVERSE_NARROW_DIVISOR_COST: (u64, i64) = (21, 0);
+/// VM cost when no inverse exists and the high limb of the reported divisor is not zero and is
+/// less than `2^64`.
+const NO_INVERSE_SMALL_HIGH_COST: (u64, i64) = (20, 1);
+/// VM cost when no inverse exists and the high limb of the reported divisor is `2^64` or more.
+const NO_INVERSE_LARGE_HIGH_COST: (u64, i64) = (21, 1);
+
+/// Select the VM cost of the exit of `u256_guarantee_inv_mod_n` that reports no inverse.
+///
+/// ## Rule
+///
+/// The VM hint reports a common divisor `g` of the value and the modulus. `g` is the greatest
+/// common divisor `gcd`, or 2 when `gcd` is even. The CASM code then takes a path that depends
+/// on the modulus and on the high limb of `g`. The costs come from the CASM code of the
+/// compiler version 2.22. With other CASM code the function returns an error.
+fn set_no_inverse_vm_cost<'ctx, 'this>(
+    context: &'ctx Context,
+    helper: &LibfuncHelper<'ctx, 'this>,
+    block: &'this Block<'ctx>,
+    gcd: Value<'ctx, 'this>,
+    modulus: Value<'ctx, 'this>,
+    location: Location<'ctx>,
+) -> Result<()> {
+    const NO_INVERSE_BRANCH: usize = 1;
+    let position = |cost: (u64, i64)| helper.vm_cost_position(NO_INVERSE_BRANCH, cost.0, cost.1);
+    let (Some(modulus_one), Some(narrow), Some(small_high), Some(large_high)) = (
+        position(NO_INVERSE_MODULUS_ONE_COST)?,
+        position(NO_INVERSE_NARROW_DIVISOR_COST)?,
+        position(NO_INVERSE_SMALL_HIGH_COST)?,
+        position(NO_INVERSE_LARGE_HIGH_COST)?,
+    ) else {
+        return Ok(());
+    };
+    let ty = gcd.r#type();
+    let constant = |value: u64| block.const_int(context, location, value, VM_COST_BITS);
+    let k0 = block.const_int_from_type(context, location, 0, ty)?;
+    let k1 = block.const_int_from_type(context, location, 1, ty)?;
+    let k128 = block.const_int_from_type(context, location, 128, ty)?;
+    let k64 = block.const_int_from_type(context, location, 64, ty)?;
+
+    let gcd_hi = block.shrui(gcd, k128, location)?;
+    let is_small_high = block.cmpi(
+        context,
+        CmpiPredicate::Eq,
+        block.shrui(gcd_hi, k64, location)?,
+        k0,
+        location,
+    )?;
+    let index = block.append_op_result(arith::select(
+        is_small_high,
+        constant(small_high)?,
+        constant(large_high)?,
+        location,
+    ))?;
+    // An even `gcd` is reported as 2, which fits in 128 bits.
+    let is_even = block.cmpi(
+        context,
+        CmpiPredicate::Eq,
+        block.append_op_result(arith::andi(gcd, k1, location))?,
+        k0,
+        location,
+    )?;
+    let is_narrow = block.cmpi(context, CmpiPredicate::Eq, gcd_hi, k0, location)?;
+    let is_narrow = block.append_op_result(arith::ori(is_even, is_narrow, location))?;
+    let index =
+        block.append_op_result(arith::select(is_narrow, constant(narrow)?, index, location))?;
+    let is_modulus_one = block.cmpi(context, CmpiPredicate::Eq, modulus, k1, location)?;
+    let index = block.append_op_result(arith::select(
+        is_modulus_one,
+        constant(modulus_one)?,
+        index,
+        location,
+    ))?;
+    helper.set_vm_cost_index(NO_INVERSE_BRANCH, index);
+    Ok(())
 }
 
 /// Generate MLIR operations for the `u256_guarantee_inv_mod_n` libfunc.
@@ -575,6 +693,8 @@ pub fn build_u256_guarantee_inv_mod_n<'ctx, 'this>(
         location,
     ));
 
+    // The greatest common divisor of zero and `rhs` is `rhs`.
+    set_no_inverse_vm_cost(context, helper, no_inverse_block, rhs, rhs, location)?;
     helper.br(
         no_inverse_block,
         1,
@@ -676,6 +796,22 @@ pub fn build_u256_guarantee_inv_mod_n<'ctx, 'this>(
     // https://github.com/starkware-libs/cairo/blob/v2.12.0-dev.1/crates/cairo-lang-sierra-to-casm/src/invocations/int/unsigned256.rs#L21
     let range_check_inverse =
         increment_builtin_counter_by(context, entry, location, range_check, 9)?;
+
+    // The CASM code proves that the inverse is less than the modulus. The proof takes more
+    // steps when the high limbs of the two values are equal.
+    if let (Some(different), Some(equal)) = (
+        helper.vm_cost_position(0, INVERSE_COST.0, INVERSE_COST.1)?,
+        helper.vm_cost_position(0, INVERSE_EQUAL_HIGH_COST.0, INVERSE_EQUAL_HIGH_COST.1)?,
+    ) {
+        let rhs_hi = entry.shrui(rhs, k128, location)?;
+        let inv_hi = entry.shrui(inv, k128, location)?;
+        let is_equal = entry.cmpi(context, CmpiPredicate::Eq, rhs_hi, inv_hi, location)?;
+        let different = entry.const_int(context, location, different, VM_COST_BITS)?;
+        let equal = entry.const_int(context, location, equal, VM_COST_BITS)?;
+        let index = entry.append_op_result(arith::select(is_equal, equal, different, location))?;
+        helper.set_vm_cost_index(0, index);
+    }
+    set_no_inverse_vm_cost(context, helper, entry, gcd, rhs, location)?;
 
     helper.cond_br(
         context,

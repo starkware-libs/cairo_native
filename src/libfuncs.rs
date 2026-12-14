@@ -604,6 +604,24 @@ where
         }
     }
 
+    /// Return the position of the cost `(steps, holes)` among the possible costs of exit `branch`.
+    ///
+    /// Return `None` when the exit has one cost, so the libfunc selects nothing. If the exit has
+    /// several costs and none is equal to `(steps, holes)`, the CASM code is not the expected one
+    /// and the function returns [`VmResourcesError::VariableCost`].
+    pub fn vm_cost_position(&self, branch: usize, steps: u64, holes: i64) -> Result<Option<u64>> {
+        let (Some(emitter), Some(choices)) = (&self.vm_costs, self.vm_cost_choices(branch)) else {
+            return Ok(None);
+        };
+        match choices
+            .iter()
+            .position(|cost| *cost == Cost { steps, holes })
+        {
+            Some(position) => Ok(Some(position as u64)),
+            None => Err(VmResourcesError::VariableCost(emitter.statement))?,
+        }
+    }
+
     /// Select the cost of exit `branch` from conditions. Condition `i` is one bit of the position:
     /// it adds `2^i` when it holds. The function does nothing when the exit has one cost.
     ///
