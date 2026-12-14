@@ -14,13 +14,16 @@ use lambdaworks_math::field::fields::mersenne31::extensions::Degree4ExtensionFie
 use lazy_static::lazy_static;
 use num_bigint::BigUint;
 use num_traits::{ToPrimitive, Zero};
-use starknet_curve::curve_params::BETA;
+use starknet_curve::curve_params::{
+    BETA, PEDERSEN_P0, PEDERSEN_P1, PEDERSEN_P2, PEDERSEN_P3, SHIFT_POINT,
+};
 use starknet_types_core::{
     curve::{AffinePoint, ProjectivePoint},
     felt::{Felt, NonZeroFelt},
     hash::StarkHash,
     qm31::QM31,
 };
+use std::vec::IntoIter;
 use std::{
     alloc::Layout,
     cell::{Cell, RefCell},
@@ -32,7 +35,6 @@ use std::{
     os::fd::FromRawFd,
     ptr::{self, null_mut},
 };
-use std::vec::IntoIter;
 
 // Thread-local handle to the per-execution arena (boxes, nullables, arrays).
 thread_local! {
@@ -242,6 +244,86 @@ pub unsafe extern "C" fn cairo_native__libfunc__debug__print(
     0
 }
 
+/// The number of points in one window of [`PedersenTables`]: one for each non-zero byte value.
+const PEDERSEN_WINDOW_SIZE: usize = u8::MAX as usize;
+/// The number of bytes of a felt252 that the first base point of an operand covers.
+const PEDERSEN_LOW_BYTES: usize = 31;
+
+/// The constant tables of [`pedersen_hash`].
+///
+/// The Pedersen hash is `SHIFT_POINT + a_low * P0 + a_high * P1 + b_low * P2 + b_high * P3`,
+/// where `low` is the 248 least significant bits of an operand and `high` is the other bits.
+struct PedersenTables {
+    /// One table for each operand. `operands[n][PEDERSEN_WINDOW_SIZE * k + d - 1]` is the point
+    /// that byte `k` of operand `n` adds to the hash when the byte has the value `d`.
+    operands: [Vec<AffinePoint>; 2],
+}
+
+impl PedersenTables {
+    fn new() -> Self {
+        let operand = |low_base: &AffinePoint, high_base: &AffinePoint| {
+            let mut table = Vec::with_capacity(PEDERSEN_WINDOW_SIZE * 32);
+            Self::push_windows(&mut table, low_base, PEDERSEN_LOW_BYTES);
+            Self::push_windows(&mut table, high_base, 1);
+            table
+        };
+
+        Self {
+            operands: [
+                operand(&PEDERSEN_P0, &PEDERSEN_P1),
+                operand(&PEDERSEN_P2, &PEDERSEN_P3),
+            ],
+        }
+    }
+
+    /// Append `window_count` windows of multiples of `base` to `table`.
+    ///
+    /// Window `k` holds `d * 256^k * base` for each `d` from 1 to 255.
+    fn push_windows(table: &mut Vec<AffinePoint>, base: &AffinePoint, window_count: usize) {
+        let mut window_base = ProjectivePoint::from_affine_unchecked(base.x(), base.y());
+        for _ in 0..window_count {
+            let mut multiple = window_base.clone();
+            for _ in 0..PEDERSEN_WINDOW_SIZE {
+                table.push(
+                    multiple
+                        .to_affine()
+                        .expect("a small multiple of a base point is not the identity point"),
+                );
+                multiple += &window_base;
+            }
+            // After 255 additions, `multiple == 256 * window_base`.
+            window_base = multiple;
+        }
+    }
+}
+
+lazy_static! {
+    static ref PEDERSEN_TABLES: PedersenTables = PedersenTables::new();
+}
+
+/// Compute the Pedersen hash of two felts.
+///
+/// ## Algorithm
+///
+/// The function adds one constant point for each non-zero byte of the operands. The reference
+/// implementation adds one point for each 4 bits, which is twice the number of additions.
+pub fn pedersen_hash(lhs: &Felt, rhs: &Felt) -> Felt {
+    let tables = &*PEDERSEN_TABLES;
+
+    let mut sum = ProjectivePoint::from_affine_unchecked(SHIFT_POINT.x(), SHIFT_POINT.y());
+    for (operand, table) in [lhs, rhs].into_iter().zip(&tables.operands) {
+        for (k, byte) in operand.to_bytes_le().into_iter().enumerate() {
+            if byte != 0 {
+                sum += &table[PEDERSEN_WINDOW_SIZE * k + byte as usize - 1];
+            }
+        }
+    }
+
+    // The sum is the identity point only if a relation between the base points is known. The
+    // reference implementation returns 0 in that case.
+    sum.to_affine().map_or(Felt::ZERO, |point| point.x())
+}
+
 /// Compute `pedersen(lhs, rhs)` and store it into `dst`.
 ///
 /// All its operands need the values in big endian.
@@ -271,8 +353,7 @@ pub unsafe extern "C" fn cairo_native__libfunc__pedersen(
     let rhs = Felt::from_bytes_le(&rhs);
 
     // Compute pedersen hash and copy the result into `dst`.
-    let res = starknet_types_core::hash::Pedersen::hash(&lhs, &rhs);
-    *dst = res.to_bytes_le();
+    *dst = pedersen_hash(&lhs, &rhs).to_bytes_le();
 }
 
 /// Compute `hades_permutation(op0, op1, op2)` and replace the operands with the results.
@@ -1216,6 +1297,41 @@ pub fn as_cairo_short_string_ex(value: &Felt, length: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    proptest::proptest! {
+        /// The table-based hash must agree with the reference hash.
+        #[test]
+        fn pedersen_hash_matches_reference(
+            lhs in proptest::prelude::any::<[u8; 32]>(),
+            rhs in proptest::prelude::any::<[u8; 32]>(),
+            small in proptest::prelude::any::<bool>(),
+        ) {
+            let lhs = Felt::from_bytes_le(&lhs);
+            let rhs = if small { Felt::from(rhs[0] as u64) } else { Felt::from_bytes_le(&rhs) };
+
+            let expected = starknet_types_core::hash::Pedersen::hash(&lhs, &rhs);
+            let actual = pedersen_hash(&lhs, &rhs);
+            println!("lhs = {lhs:#x}, rhs = {rhs:#x}, expected = {expected:#x}, actual = {actual:#x}");
+            proptest::prop_assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn pedersen_hash_edge_cases() {
+        for (lhs, rhs) in [
+            (Felt::ZERO, Felt::ZERO),
+            (Felt::ONE, Felt::ZERO),
+            (Felt::ZERO, Felt::ONE),
+            (Felt::MAX, Felt::MAX),
+        ] {
+            let expected = starknet_types_core::hash::Pedersen::hash(&lhs, &rhs);
+            let actual = pedersen_hash(&lhs, &rhs);
+            println!(
+                "lhs = {lhs:#x}, rhs = {rhs:#x}, expected = {expected:#x}, actual = {actual:#x}"
+            );
+            assert_eq!(actual, expected);
+        }
+    }
+
     proptest::proptest! {
         /// The windowed multiplication must give the same point as the reference multiplication.
         #[test]
