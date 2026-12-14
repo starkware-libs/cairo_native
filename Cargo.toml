@@ -135,9 +135,11 @@ with-trace-dump = ["sierra-emu"]
 # through the sierra-emu interpreter.
 sierra-emu = ["dep:sierra-emu"]
 testing = ["dep:cairo-lang-compiler", "dep:cairo-lang-filesystem"]
+# Renders the Mermaid diagrams in the developer documentation (`cargo doc`).
+docs = ["dep:aquamarine"]
 
 [dependencies]
-aquamarine.workspace = true
+aquamarine = { workspace = true, optional = true }
 bumpalo.workspace = true
 cairo-starknet-syscalls.workspace = true
 cairo-lang-compiler = { workspace = true, optional = true }
